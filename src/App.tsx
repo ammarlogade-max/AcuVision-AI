@@ -1,53 +1,101 @@
-import React, { useState, useEffect } from 'react';
-import { 
-  INITIAL_CAMERAS, INITIAL_ALERTS, INITIAL_RULES, 
-  INITIAL_SITES, INITIAL_LEADS, INITIAL_CODES, 
-  INITIAL_AUDIT_LOGS, INITIAL_NOTIFICATIONS 
+import React, { Suspense, lazy, useState, useEffect, useCallback } from 'react';
+import {
+  INITIAL_CAMERAS,
+  INITIAL_ALERTS,
+  INITIAL_RULES,
+  INITIAL_SITES,
+  INITIAL_LEADS,
+  INITIAL_CODES,
+  INITIAL_AUDIT_LOGS,
+  INITIAL_NOTIFICATIONS,
 } from './data/initialData.ts';
-import { 
-  UserRole, Camera, Alert, SecurityRule, 
-  CustomerSite, InstallerLead, ActivationCode, 
-  AuditLog, NotificationSetting 
+import {
+  UserRole,
+  Camera,
+  Alert,
+  SecurityRule,
+  CustomerSite,
+  InstallerLead,
+  ActivationCode,
+  AuditLog,
+  NotificationSetting,
 } from './types/index.ts';
 import { Navbar } from './components/Navbar.tsx';
-import { CustomerDashboard } from './components/CustomerDashboard.tsx';
-import { InstallerDashboard } from './components/InstallerDashboard.tsx';
-import { SuperAdminDashboard } from './components/SuperAdminDashboard.tsx';
-import { ViewerDashboard } from './components/ViewerDashboard.tsx';
-import { SupabaseSetupModal } from './components/SupabaseSetupModal.tsx';
 import { MobileBottomNav } from './components/MobileBottomNav.tsx';
-import { SubscriptionBillingModal } from './components/SubscriptionBillingModal.tsx';
-import { EmergencySosDispatchModal } from './components/EmergencySosDispatchModal.tsx';
-import { AlertRingtoneModal } from './components/AlertRingtoneModal.tsx';
 import { AuthLoginModal } from './components/AuthLoginModal.tsx';
-import { 
-  apiFetchAlerts, apiCreateAlert, apiTriageAlert, apiFetchCameras, 
-  apiCreateCamera, apiFetchRules, apiUpdateRule, apiFetchSites, 
-  apiFetchLeads, apiCreateLead, apiUpdateLead, apiFetchActivationCodes, 
-  apiCreateActivationCode, apiRevokeActivationCode, apiFetchAuditLogs, 
-  apiBroadcastEmergencySos 
+import {
+  getAuthToken,
+  getMe,
+  apiFetchAlerts,
+  apiCreateAlert,
+  apiTriageAlert,
+  apiFetchCameras,
+  apiCreateCamera,
+  apiFetchRules,
+  apiUpdateRule,
+  apiFetchSites,
+  apiUpdateSite,
+  apiFetchLeads,
+  apiCreateLead,
+  apiUpdateLead,
+  apiFetchActivationCodes,
+  apiCreateActivationCode,
+  apiRevokeActivationCode,
+  apiFetchAuditLogs,
+  apiFetchNotifications,
+  apiUpdateNotifications,
 } from './utils/api.ts';
-import { playSecurityTone, stopAllAlertSounds, subscribeAlarmState, toggleAlarmMuted } from './utils/audioAlert.ts';
+import {
+  playSecurityTone,
+  stopAllAlertSounds,
+  subscribeAlarmState,
+  toggleAlarmMuted,
+} from './utils/audioAlert.ts';
 import { AppLanguage } from './utils/language.ts';
-import { ShieldAlert, VolumeX, Volume2, X } from 'lucide-react';
+import { ShieldAlert, VolumeX, Volume2, X, RefreshCw } from 'lucide-react';
+
+const CustomerDashboard = lazy(() =>
+  import('./components/CustomerDashboard.tsx').then((m) => ({ default: m.CustomerDashboard }))
+);
+const InstallerDashboard = lazy(() =>
+  import('./components/InstallerDashboard.tsx').then((m) => ({ default: m.InstallerDashboard }))
+);
+const SuperAdminDashboard = lazy(() =>
+  import('./components/SuperAdminDashboard.tsx').then((m) => ({ default: m.SuperAdminDashboard }))
+);
+const ViewerDashboard = lazy(() =>
+  import('./components/ViewerDashboard.tsx').then((m) => ({ default: m.ViewerDashboard }))
+);
+const EmergencySosDispatchModal = lazy(() =>
+  import('./components/EmergencySosDispatchModal.tsx').then((m) => ({ default: m.EmergencySosDispatchModal }))
+);
+const AlertRingtoneModal = lazy(() =>
+  import('./components/AlertRingtoneModal.tsx').then((m) => ({ default: m.AlertRingtoneModal }))
+);
+
+interface SessionUser {
+  id: string;
+  name: string;
+  role: UserRole;
+  email: string;
+  siteId?: string;
+}
 
 export default function App() {
-  const [currentUser, setCurrentUser] = useState<{ id: string; name: string; role: UserRole; email: string }>({
-    id: 'user-customer',
-    name: 'Ramesh Sharma (Shop Owner)',
-    role: 'customer',
-    email: 'ramesh@sharma-electronics.com',
-  });
-  const [currentRole, setCurrentRole] = useState<UserRole>('customer');
+  const [currentUser, setCurrentUser] = useState<SessionUser | null>(null);
+  const [isCheckingAuth, setIsCheckingAuth] = useState<boolean>(true);
+  const [isLoadingData, setIsLoadingData] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
   const [language, setLanguage] = useState<AppLanguage>('en');
   const [mobileTab, setMobileTab] = useState<string>('overview');
-  const [isBillingModalOpen, setIsBillingModalOpen] = useState(false);
   const [isSosModalOpen, setIsSosModalOpen] = useState(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
-  
+  const [isRingtoneModalOpen, setIsRingtoneModalOpen] = useState(false);
+
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = localStorage.getItem('acuvision_theme');
-    return (saved === 'dark' || saved === 'light') ? saved : 'light';
+    return saved === 'light' || saved === 'dark' ? saved : 'dark';
   });
 
   useEffect(() => {
@@ -59,7 +107,6 @@ export default function App() {
     }
   }, [theme]);
 
-  // Real Backend State
   const [cameras, setCameras] = useState<Camera[]>(INITIAL_CAMERAS);
   const [alerts, setAlerts] = useState<Alert[]>(INITIAL_ALERTS);
   const [rules, setRules] = useState<SecurityRule[]>(INITIAL_RULES);
@@ -68,49 +115,89 @@ export default function App() {
   const [activationCodes, setActivationCodes] = useState<ActivationCode[]>(INITIAL_CODES);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>(INITIAL_AUDIT_LOGS);
   const [notifications, setNotifications] = useState<NotificationSetting>(INITIAL_NOTIFICATIONS);
-  const [isSupabaseModalOpen, setIsSupabaseModalOpen] = useState(false);
-  const [isRingtoneModalOpen, setIsRingtoneModalOpen] = useState(false);
   const [activeToastAlert, setActiveToastAlert] = useState<Alert | null>(null);
   const [alarmState, setAlarmState] = useState<{ isPlaying: boolean; isMuted: boolean }>({
     isPlaying: false,
     isMuted: false,
   });
 
-  useEffect(() => {
-    return subscribeAlarmState(setAlarmState);
-  }, []);
+  useEffect(() => subscribeAlarmState(setAlarmState), []);
 
-  // Sync with persistent backend API on mount
-  useEffect(() => {
-    const stored = localStorage.getItem('acuvision_user');
-    if (stored) {
-      try {
-        const parsed = JSON.parse(stored);
-        setCurrentUser(parsed);
-        setCurrentRole(parsed.role);
-      } catch (e) {
-        console.warn('Session parse error:', e);
-      }
-    }
-
-    // Load initial data from persistent backend
-    apiFetchAlerts().then((data) => { if (data?.length) setAlerts(data); }).catch(console.warn);
-    apiFetchCameras().then((data) => { if (data?.length) setCameras(data); }).catch(console.warn);
-    apiFetchRules().then((data) => { if (data?.length) setRules(data); }).catch(console.warn);
-    apiFetchSites().then((data) => { if (data?.length) setSites(data); }).catch(console.warn);
-    apiFetchLeads().then((data) => { if (data?.length) setLeads(data); }).catch(console.warn);
-    apiFetchActivationCodes().then((data) => { if (data?.length) setActivationCodes(data); }).catch(console.warn);
-    apiFetchAuditLogs().then((data) => { if (data?.length) setAuditLogs(data); }).catch(console.warn);
-  }, []);
-
-  // --- Handlers Calling Real Backend ---
-  const handleAddCamera = async (newCam: Camera) => {
+  const loadWorkspaceData = useCallback(async (user: SessionUser) => {
+    setIsLoadingData(true);
+    setLoadError(null);
     try {
-      const saved = await apiCreateCamera(newCam);
-      setCameras((prev) => [saved, ...prev]);
-    } catch {
-      setCameras((prev) => [newCam, ...prev]);
+      const [alertsData, camerasData, rulesData, sitesData, notifData] = await Promise.all([
+        apiFetchAlerts(),
+        apiFetchCameras(),
+        apiFetchRules(),
+        apiFetchSites(),
+        apiFetchNotifications().catch(() => INITIAL_NOTIFICATIONS),
+      ]);
+      setAlerts(alertsData);
+      setCameras(camerasData);
+      if (rulesData.length) setRules(rulesData);
+      if (sitesData.length) setSites(sitesData);
+      setNotifications(notifData);
+
+      if (user.role === 'super_admin' || user.role === 'installer') {
+        const leadsData = await apiFetchLeads().catch(() => []);
+        setLeads(leadsData);
+      }
+      if (user.role === 'super_admin') {
+        const [codesData, logsData] = await Promise.all([
+          apiFetchActivationCodes().catch(() => []),
+          apiFetchAuditLogs().catch(() => []),
+        ]);
+        setActivationCodes(codesData);
+        setAuditLogs(logsData);
+      }
+    } catch (err: any) {
+      setLoadError(err?.message || 'Could not sync data from backend server.');
+    } finally {
+      setIsLoadingData(false);
     }
+  }, []);
+
+  useEffect(() => {
+    const token = getAuthToken();
+    if (!token) {
+      setIsCheckingAuth(false);
+      return;
+    }
+    getMe(token)
+      .then((res) => {
+        if (res?.user) {
+          setCurrentUser(res.user);
+          localStorage.setItem('acuvision_user', JSON.stringify(res.user));
+          return loadWorkspaceData(res.user);
+        }
+      })
+      .catch(() => {
+        localStorage.removeItem('acuvision_token');
+        localStorage.removeItem('acuvision_user');
+        setCurrentUser(null);
+      })
+      .finally(() => setIsCheckingAuth(false));
+  }, [loadWorkspaceData]);
+
+  const handleLogout = () => {
+    stopAllAlertSounds();
+    localStorage.removeItem('acuvision_token');
+    localStorage.removeItem('acuvision_user');
+    setCurrentUser(null);
+    setAlerts([]);
+    setCameras([]);
+  };
+
+  const handleAddCamera = async (newCam: Camera) => {
+    const exists = cameras.some((c) => c.id === newCam.id);
+    if (exists) {
+      setCameras((prev) => prev.map((c) => (c.id === newCam.id ? newCam : c)));
+      return;
+    }
+    const saved = await apiCreateCamera(newCam);
+    setCameras((prev) => [...prev, saved]);
   };
 
   const handleAlertTriggered = async (newAlert: Alert) => {
@@ -122,151 +209,111 @@ export default function App() {
       setAlerts((prev) => [newAlert, ...prev]);
       setActiveToastAlert(newAlert);
     }
-    // Check if matching security rule has soundChime enabled for this incident type/channel
     const matchingRule = rules.find((r) => r.incidentType === newAlert.incidentType && r.enabled);
     const soundEnabledOnChannel = matchingRule ? matchingRule.alertChannels?.soundChime !== false : true;
-
     if (notifications.soundAlertsEnabled && soundEnabledOnChannel && !alarmState.isMuted) {
       playSecurityTone(notifications.chimeSound);
     }
   };
 
-  // SRS Real / False Alarm Feedback Sensitivity Tuning
   const handleUpdateAlertStatus = async (alertId: string, status: Alert['status'], notes?: string) => {
-    try {
-      const res = await apiTriageAlert(alertId, status, notes, currentUser.name);
-      setAlerts((prev) => prev.map((a) => a.id === alertId ? res.alert : a));
-      if (res.tunedRule) {
-        setRules((prev) => prev.map((r) => r.id === res.tunedRule?.id ? res.tunedRule! : r));
-      }
-    } catch {
-      setAlerts((prev) =>
-        prev.map((a) =>
-          a.id === alertId
-            ? { ...a, status, reviewedBy: currentUser.name, reviewedAt: 'Just now', reviewNotes: notes }
-            : a
-        )
-      );
+    const res = await apiTriageAlert(alertId, status, notes, currentUser?.name);
+    setAlerts((prev) => prev.map((a) => (a.id === alertId ? res.alert : a)));
+    if (res.tunedRule) {
+      setRules((prev) => prev.map((r) => (r.id === res.tunedRule?.id ? res.tunedRule! : r)));
     }
   };
 
   const handleUpdateRule = async (ruleId: string, updates: Partial<SecurityRule>) => {
-    try {
-      const updated = await apiUpdateRule(ruleId, updates);
-      setRules((prev) => prev.map((r) => (r.id === ruleId ? updated : r)));
-    } catch {
-      setRules((prev) => prev.map((r) => (r.id === ruleId ? { ...r, ...updates } : r)));
-    }
+    const updated = await apiUpdateRule(ruleId, updates);
+    setRules((prev) => prev.map((r) => (r.id === ruleId ? updated : r)));
   };
 
-  const handleUpdateNotifications = (updates: Partial<NotificationSetting>) => {
-    setNotifications((prev) => ({ ...prev, ...updates }));
+  const handleUpdateNotifications = async (updates: Partial<NotificationSetting>) => {
+    const updated = await apiUpdateNotifications(updates);
+    setNotifications(updated);
   };
 
   const handleSubmitLead = async (leadData: Omit<InstallerLead, 'id' | 'createdAt' | 'status' | 'monthlyCommission'>) => {
-    try {
-      const created = await apiCreateLead(leadData);
-      setLeads((prev) => [created, ...prev]);
-    } catch {
-      const newLead: InstallerLead = {
-        ...leadData,
-        id: `lead-${Date.now()}`,
-        createdAt: 'Just now',
-        status: 'pending',
-        monthlyCommission: 350,
-      };
-      setLeads((prev) => [newLead, ...prev]);
-    }
+    const created = await apiCreateLead(leadData);
+    setLeads((prev) => [created, ...prev]);
   };
 
-  const handleRunInstallWizard = (siteId: string, activationCode: string) => {
+  const handleRunInstallWizard = (_siteId: string, activationCode: string) => {
     setActivationCodes((prev) =>
-      prev.map((c) =>
-        c.code === activationCode
-          ? { ...c, status: 'activated', deviceFingerprint: `hw_installed_${Date.now().toString().slice(-4)}` }
-          : c
-      )
+      prev.map((c) => (c.code === activationCode ? { ...c, status: 'activated' } : c))
     );
   };
 
-  const handleGenerateCode = async (siteName: string, installerId: string) => {
+  const handleGenerateCode = async (siteName: string) => {
     const site = sites.find((s) => s.name === siteName) || sites[0];
-    try {
-      const created = await apiCreateActivationCode(site.id, site.cameraCount || 4);
-      setActivationCodes((prev) => [created, ...prev]);
-    } catch {
-      const randPart = Math.random().toString(36).substring(2, 6).toUpperCase();
-      const codeStr = `ACU-SIT-${Math.floor(1000 + Math.random() * 9000)}-${randPart}`;
-      const newCode: ActivationCode = {
-        id: `code-${Date.now()}`,
-        code: codeStr,
-        siteId: site.id,
-        siteName,
-        installerId,
-        status: 'available',
-        createdAt: new Date().toISOString().slice(0, 10),
-        expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
-      };
-      setActivationCodes((prev) => [newCode, ...prev]);
-    }
+    const created = await apiCreateActivationCode(site.id, site.cameraCount || 4);
+    setActivationCodes((prev) => [created, ...prev]);
   };
 
   const handleRevokeCode = async (codeId: string) => {
-    try {
-      await apiRevokeActivationCode(codeId);
-    } catch (e) {
-      console.warn(e);
+    const ok = await apiRevokeActivationCode(codeId);
+    if (ok) {
+      setActivationCodes((prev) => prev.map((c) => (c.id === codeId ? { ...c, status: 'revoked' } : c)));
     }
-    setActivationCodes((prev) =>
-      prev.map((c) => (c.id === codeId ? { ...c, status: 'revoked' } : c))
-    );
   };
 
   const handleApproveLead = async (leadId: string) => {
-    try {
-      const updated = await apiUpdateLead(leadId, { status: 'approved' });
-      setLeads((prev) => prev.map((l) => (l.id === leadId ? updated : l)));
-    } catch {
-      setLeads((prev) =>
-        prev.map((l) => (l.id === leadId ? { ...l, status: 'approved' } : l))
-      );
-    }
+    const updated = await apiUpdateLead(leadId, { status: 'approved' });
+    setLeads((prev) => prev.map((l) => (l.id === leadId ? updated : l)));
   };
 
-  const handleToggleSiteStatus = (siteId: string) => {
-    setSites((prev) =>
-      prev.map((s) =>
-        s.id === siteId
-          ? { ...s, status: s.status === 'active' ? 'suspended' : 'active' }
-          : s
-      )
-    );
+  const handleToggleSiteStatus = async (siteId: string) => {
+    const target = sites.find((s) => s.id === siteId);
+    if (!target) return;
+    const nextStatus = target.status === 'active' ? 'suspended' : 'active';
+    const updated = await apiUpdateSite(siteId, { status: nextStatus });
+    setSites((prev) => prev.map((s) => (s.id === siteId ? updated : s)));
   };
+
+  if (isCheckingAuth) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-100 dark:bg-[#090d16] text-xs text-slate-500">
+        Verifying session...
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <AuthLoginModal
+        isOpen
+        isBlockingGate
+        language={language}
+        onClose={() => {}}
+        onLoginSuccess={(user) => {
+          setCurrentUser(user);
+          setMobileTab('overview');
+          void loadWorkspaceData(user);
+        }}
+      />
+    );
+  }
 
   const unreadAlertCount = alerts.filter((a) => a.status === 'new').length;
+  const activeSite = sites.find((s) => s.id === currentUser.siteId) || sites[0];
 
   return (
-    <div className="min-h-screen w-full overflow-x-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col font-sans selection:bg-indigo-500 selection:text-white transition-colors">
-      
-      {/* Top Navbar */}
+    <div className="min-h-screen w-full overflow-x-hidden bg-[#f4f6f9] dark:bg-[#090d16] text-slate-900 dark:text-slate-100 flex flex-col font-sans">
       <Navbar
-        currentRole={currentRole}
+        currentRole={currentUser.role}
         currentUser={currentUser}
-        onRoleChange={(newRole) => {
-          setCurrentRole(newRole);
-          setCurrentUser((prev) => ({ ...prev, role: newRole }));
-        }}
-        onOpenSupabaseGuide={() => setIsSupabaseModalOpen(true)}
-        onOpenBilling={() => setIsBillingModalOpen(true)}
+        siteName={activeSite?.name}
         onOpenSos={() => setIsSosModalOpen(true)}
         onOpenRingtoneSettings={() => setIsRingtoneModalOpen(true)}
         onOpenAuthModal={() => setIsAuthModalOpen(true)}
+        onLogout={handleLogout}
         isAlarmPlaying={alarmState.isPlaying}
         isAlarmMuted={alarmState.isMuted}
         onSilenceAlarm={stopAllAlertSounds}
         onToggleMuteAlarm={() => {
           const nextMuted = toggleAlarmMuted();
-          setNotifications((prev) => ({ ...prev, soundAlertsEnabled: !nextMuted }));
+          void handleUpdateNotifications({ soundAlertsEnabled: !nextMuted }).catch(() => {});
         }}
         unreadAlertCount={unreadAlertCount}
         language={language}
@@ -277,196 +324,195 @@ export default function App() {
         onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
       />
 
-      {/* Main Content Viewport with mobile & tablet bottom bar offset */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 pb-24 lg:pb-8">
-        {currentRole === 'customer' && (
-          <CustomerDashboard
-            cameras={cameras}
-            alerts={alerts}
-            rules={rules}
-            notifications={notifications}
-            sites={sites}
-            theme={theme}
-            onAddCamera={handleAddCamera}
-            onAlertTriggered={handleAlertTriggered}
-            onUpdateAlertStatus={handleUpdateAlertStatus}
-            onUpdateRule={handleUpdateRule}
-            onUpdateNotifications={handleUpdateNotifications}
-            language={language}
-            onToggleLanguage={() => setLanguage((l) => (l === 'en' ? 'hi' : 'en'))}
-            activeTab={mobileTab}
-            onTabChange={setMobileTab}
-          />
+        {loadError && (
+          <div
+            role="alert"
+            className="mb-4 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-200 text-xs flex items-center justify-between gap-3"
+          >
+            <span>{loadError}</span>
+            <button
+              type="button"
+              onClick={() => void loadWorkspaceData(currentUser)}
+              className="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-semibold flex items-center gap-1 shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+          </div>
         )}
 
-        {currentRole === 'installer' && (
-          <InstallerDashboard
-            sites={sites}
-            leads={leads}
-            onSubmitLead={handleSubmitLead}
-            onRunInstallWizard={handleRunInstallWizard}
-          />
-        )}
+        {isLoadingData ? (
+          <div className="p-12 text-center text-xs text-slate-500">Loading surveillance workspace...</div>
+        ) : (
+          <Suspense fallback={<div className="p-12 text-center text-xs text-slate-500">Loading module...</div>}>
+            {currentUser.role === 'customer' && (
+              <CustomerDashboard
+                cameras={cameras}
+                alerts={alerts}
+                rules={rules}
+                notifications={notifications}
+                sites={sites}
+                onAddCamera={handleAddCamera}
+                onUpdateCameraLocal={(updated) =>
+                  setCameras((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
+                }
+                onDeleteCameraLocal={(id) => setCameras((prev) => prev.filter((c) => c.id !== id))}
+                onAlertTriggered={handleAlertTriggered}
+                onUpdateAlertStatus={handleUpdateAlertStatus}
+                onUpdateRule={handleUpdateRule}
+                onUpdateNotifications={handleUpdateNotifications}
+                onOpenRingtoneModal={() => setIsRingtoneModalOpen(true)}
+                language={language}
+                onToggleLanguage={() => setLanguage((l) => (l === 'en' ? 'hi' : 'en'))}
+                activeTab={mobileTab}
+                onTabChange={setMobileTab}
+              />
+            )}
 
-        {currentRole === 'super_admin' && (
-          <SuperAdminDashboard
-            sites={sites}
-            leads={leads}
-            activationCodes={activationCodes}
-            auditLogs={auditLogs}
-            alerts={alerts}
-            onGenerateCode={handleGenerateCode}
-            onRevokeCode={handleRevokeCode}
-            onApproveLead={handleApproveLead}
-            onToggleSiteStatus={handleToggleSiteStatus}
-          />
-        )}
+            {currentUser.role === 'installer' && (
+              <InstallerDashboard
+                sites={sites}
+                leads={leads}
+                onSubmitLead={handleSubmitLead}
+                onRunInstallWizard={handleRunInstallWizard}
+              />
+            )}
 
-        {currentRole === 'viewer' && (
-          <ViewerDashboard alerts={alerts} />
+            {currentUser.role === 'super_admin' && (
+              <SuperAdminDashboard
+                sites={sites}
+                leads={leads}
+                activationCodes={activationCodes}
+                auditLogs={auditLogs}
+                alerts={alerts}
+                onGenerateCode={(siteName) => void handleGenerateCode(siteName)}
+                onRevokeCode={(id) => void handleRevokeCode(id)}
+                onApproveLead={(id) => void handleApproveLead(id)}
+                onToggleSiteStatus={(id) => void handleToggleSiteStatus(id)}
+              />
+            )}
+
+            {currentUser.role === 'viewer' && <ViewerDashboard alerts={alerts} />}
+          </Suspense>
         )}
       </main>
 
-      {/* Mobile Bottom Navigation Bar (Fixed for Mobile Screens) */}
-      <MobileBottomNav
-        activeTab={mobileTab}
-        onTabChange={setMobileTab}
-        unreadCount={unreadAlertCount}
-        language={language}
-      />
+      {currentUser.role === 'customer' && (
+        <MobileBottomNav
+          activeTab={mobileTab}
+          onTabChange={setMobileTab}
+          unreadCount={unreadAlertCount}
+          language={language}
+        />
+      )}
 
-      {/* Toast Alert Banner */}
       {activeToastAlert && (
-        <div className="fixed bottom-20 lg:bottom-6 inset-x-3 sm:inset-x-auto sm:right-4 z-50 sm:max-w-md sm:w-full animate-in slide-in-from-bottom duration-300">
-          <div className="bg-red-950/95 border-2 border-red-500 rounded-xl p-4 shadow-2xl backdrop-blur-md flex flex-col gap-3 text-red-200">
+        <div
+          role="alert"
+          aria-live="assertive"
+          className="fixed bottom-20 lg:bottom-6 inset-x-3 sm:inset-x-auto sm:right-4 z-50 sm:max-w-md sm:w-full"
+        >
+          <div className="bg-rose-950/95 border-2 border-rose-500 rounded-xl p-4 shadow-2xl flex flex-col gap-3 text-rose-100">
             <div className="flex items-start justify-between gap-3">
-              <div className="flex items-start gap-3">
-                <ShieldAlert className="w-5 h-5 text-red-400 shrink-0 mt-0.5 animate-pulse" />
+              <div className="flex items-start gap-2.5">
+                <ShieldAlert className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
                 <div className="space-y-1 text-xs">
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold text-slate-100 uppercase tracking-wide">
-                      {activeToastAlert.incidentType.replace(/_/g, ' ')}
-                    </span>
-                    <span className="px-1.5 py-0.2 rounded text-[10px] font-mono bg-red-950 text-red-300 border border-red-800 font-bold">
-                      CRITICAL
-                    </span>
-                  </div>
-                  <p className="text-slate-200 font-medium text-[11px]">{activeToastAlert.summary}</p>
-                  <div className="text-slate-400 text-[10px]">{activeToastAlert.cameraName} · Just now</div>
+                  <div className="font-bold uppercase">{activeToastAlert.incidentType.replace(/_/g, ' ')}</div>
+                  <p className="text-slate-200">{activeToastAlert.summary}</p>
+                  <div className="text-slate-400 text-[11px]">{activeToastAlert.cameraName}</div>
                 </div>
               </div>
               <button
+                type="button"
                 onClick={() => {
                   stopAllAlertSounds();
                   setActiveToastAlert(null);
                 }}
-                className="text-slate-400 hover:text-slate-100"
-                title="Dismiss & silence alarm"
+                aria-label="Dismiss alert toast"
+                className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-300 hover:bg-white/10"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="flex items-center gap-2 pt-1 border-t border-red-900/70">
+            <div className="flex items-center gap-2 pt-1 border-t border-rose-900">
               <button
+                type="button"
                 onClick={() => stopAllAlertSounds()}
-                className="flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-white text-red-700 hover:bg-red-50 font-bold text-xs transition-colors shadow-sm"
+                className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-white text-rose-700 font-bold text-xs"
               >
                 <VolumeX className="w-3.5 h-3.5" />
-                <span>{alarmState.isPlaying ? 'Stop Alarm Now' : 'Silence Alarm'}</span>
+                <span>{alarmState.isPlaying ? 'Stop Alarm' : 'Silence'}</span>
               </button>
               <button
+                type="button"
                 onClick={() => {
                   const nextMuted = toggleAlarmMuted();
-                  setNotifications((prev) => ({ ...prev, soundAlertsEnabled: !nextMuted }));
+                  void handleUpdateNotifications({ soundAlertsEnabled: !nextMuted }).catch(() => {});
                 }}
-                className="flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-900/80 hover:bg-red-800 border border-red-700 text-red-100 font-semibold text-xs transition-colors"
+                className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-rose-900 text-rose-100 font-semibold text-xs"
               >
                 {alarmState.isMuted ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
-                <span>{alarmState.isMuted ? 'Unmute All' : 'Mute Alarms'}</span>
+                <span>{alarmState.isMuted ? 'Unmute' : 'Mute All'}</span>
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Auth & RBAC Login Modal */}
       <AuthLoginModal
         isOpen={isAuthModalOpen}
+        language={language}
         onClose={() => setIsAuthModalOpen(false)}
-        currentRole={currentRole}
         onLoginSuccess={(user) => {
           setCurrentUser(user);
-          setCurrentRole(user.role);
-          if (user.role === 'customer') setMobileTab('overview');
+          setMobileTab('overview');
+          void loadWorkspaceData(user);
         }}
       />
 
-      {/* Supabase Setup Modal */}
-      <SupabaseSetupModal
-        isOpen={isSupabaseModalOpen}
-        onClose={() => setIsSupabaseModalOpen(false)}
-      />
+      <Suspense fallback={null}>
+        {isSosModalOpen && (
+          <EmergencySosDispatchModal
+            isOpen={isSosModalOpen}
+            onClose={() => setIsSosModalOpen(false)}
+            siteId={activeSite?.id}
+            onSosTriggered={(alert) => setAlerts((prev) => [alert, ...prev])}
+            language={language}
+          />
+        )}
+        {isRingtoneModalOpen && (
+          <AlertRingtoneModal
+            isOpen={isRingtoneModalOpen}
+            onClose={() => setIsRingtoneModalOpen(false)}
+            language={language}
+            onRingtoneUpdated={(id) => void handleUpdateNotifications({ chimeSound: id }).catch(() => {})}
+          />
+        )}
+      </Suspense>
 
-      {/* Phase 3: Store Subscription Plans & Billing Modal */}
-      <SubscriptionBillingModal
-        isOpen={isBillingModalOpen}
-        onClose={() => setIsBillingModalOpen(false)}
-        language={language}
-      />
-
-      {/* Phase 4: 1-Click Emergency SOS Dispatch Modal */}
-      <EmergencySosDispatchModal
-        isOpen={isSosModalOpen}
-        onClose={() => setIsSosModalOpen(false)}
-        language={language}
-      />
-
-      {/* Alert Ringtone & Loud Siren Settings Modal */}
-      <AlertRingtoneModal
-        isOpen={isRingtoneModalOpen}
-        onClose={() => setIsRingtoneModalOpen(false)}
-        language={language}
-        onRingtoneUpdated={(id) => handleUpdateNotifications({ chimeSound: id })}
-      />
-
-      {/* Footer */}
-      <footer className="border-t border-slate-900 py-5 sm:py-6 pb-24 lg:pb-6 text-xs text-slate-500 bg-slate-950/80">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 flex flex-col md:flex-row items-center justify-between gap-3 text-center md:text-left">
-          <div className="flex flex-wrap items-center justify-center md:justify-start gap-x-2 gap-y-1">
-            <span className="font-semibold text-slate-400">AcuVision AI (Production Architecture)</span>
-            <span className="hidden sm:inline">·</span>
-            <span>Hikvision & CP Plus Dahua Edition</span>
-            <span className="hidden sm:inline">·</span>
-            <span>Real REST Backend & HOG Person Edge Agent</span>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-center md:justify-end gap-x-3 gap-y-2 text-[11px]">
+      <footer className="border-t border-slate-200 dark:border-slate-800 py-4 pb-24 lg:pb-4 text-xs text-slate-500 bg-white dark:bg-[#0d1320]">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-2">
+          <span>AcuVision AI · Smart CCTV Operations</span>
+          <div className="flex items-center gap-3">
             <button
+              type="button"
               onClick={() => setIsSosModalOpen(true)}
-              className="text-rose-400 hover:text-rose-300 font-bold transition-colors animate-pulse"
+              className="text-rose-600 dark:text-rose-400 font-semibold hover:underline"
             >
-              🚨 1-Click SOS Dispatch
+              Emergency SOS
             </button>
-            <span className="hidden sm:inline">·</span>
+            <span>·</span>
             <button
+              type="button"
               onClick={() => setIsAuthModalOpen(true)}
-              className="text-indigo-400 hover:text-indigo-300 font-semibold transition-colors"
+              className="text-blue-600 dark:text-blue-400 font-semibold hover:underline"
             >
-              Switch Account (RBAC)
+              Switch Account
             </button>
-            <span className="hidden sm:inline">·</span>
-            <button
-              onClick={() => setIsSupabaseModalOpen(true)}
-              className="hover:text-slate-300 transition-colors"
-            >
-              Supabase SQL Schema
-            </button>
-            <span className="hidden sm:inline">·</span>
-            <span className="text-emerald-400 font-mono">Persistent Backend Active</span>
           </div>
         </div>
       </footer>
-
     </div>
   );
 }

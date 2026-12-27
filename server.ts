@@ -1,55 +1,68 @@
-import express, { Request, Response } from 'express';
+import express, { Request, Response, NextFunction } from 'express';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import net from 'net';
 import dotenv from 'dotenv';
-import { db, DATA_DIR } from './src/server/db.ts';
+import { DATA_DIR, db } from './src/server/db.ts';
+import { store } from './src/server/store.ts';
 import { analyzeSecurityFrame } from './src/server/incidentDetector.ts';
-import { Alert, Camera, SecurityRule } from './src/types/index.ts';
-import { streamRtspMjpeg, captureRtspSnapshot, testTcpSocket, isFfmpegAvailable } from './src/server/cloudDirectStreamer.ts';
+import { Alert, Camera, UserRole } from './src/types/index.ts';
+import {
+  streamRtspMjpeg,
+  captureRtspSnapshot,
+  testTcpSocket,
+  isFfmpegAvailable,
+  shutdownAllStreams,
+} from './src/server/cloudDirectStreamer.ts';
 import { cloudAnomalyEngine } from './src/server/cloudAnomalyEngine.ts';
-import { controlPlane } from './src/server/controlPlane.ts';
-import { connectivityRegistry } from './src/server/connectivity/ConnectivityRegistry.ts';
-import { streamGateway } from './src/server/streamGateway.ts';
-import { aiInferenceEngine } from './src/server/aiInferenceEngine.ts';
-import { trackingEngine } from './src/server/trackingEngine.ts';
-import { eventBus } from './src/server/eventBus.ts';
-import { productionRuleEngine } from './src/server/productionRuleEngine.ts';
-import { massOnboardingService } from './src/server/massOnboardingService.ts';
-import { observabilityService } from './src/server/observabilityService.ts';
 import { connectorService } from './src/server/connectorService.ts';
-import { reliabilityEngine } from './src/server/reliabilityEngine.ts';
+import { notificationDispatcher } from './src/server/notifications.ts';
+import {
+  assertValidRtspUrl,
+  hashPassword,
+  isPrivateOrReservedHost,
+  maskRtspUrl,
+  sanitizeSnapshotInput,
+  signSessionToken,
+  verifyPassword,
+  verifySessionToken,
+} from './src/server/security.ts';
 
 dotenv.config();
+
+interface AuthenticatedRequest extends Request {
+  authUser?: {
+    id: string;
+    email: string;
+    name: string;
+    role: UserRole;
+    siteId?: string;
+  };
+}
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
-const AUTH_SECRET = process.env.AUTH_SECRET || process.env.VAULT_SECRET_KEY || crypto.randomBytes(32).toString('hex');
-
-if (isProduction && !process.env.AUTH_SECRET) {
-  console.warn('[Server] WARNING: AUTH_SECRET is not set; generated ephemeral signing key (tokens reset on restart).');
-}
 
 app.set('trust proxy', 1);
 
-const allowedOrigins = (process.env.CORS_ORIGINS || process.env.APP_URL || '')
-  .split(',')
-  .map((o) => o.trim().replace(/\/+$/, ''))
-  .filter(Boolean);
+const allowedOrigins = new Set(
+  [
+    ...(process.env.CORS_ORIGINS || '').split(','),
+    process.env.APP_URL || '',
+    'https://acu-vision-ai.vercel.app',
+    ...(!isProduction ? ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:5173'] : []),
+  ]
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean)
+);
 
 app.use((req, res, next) => {
   const origin = req.headers.origin;
   if (origin) {
-    const normalizedOrigin = origin.replace(/\/+$/, '');
-    const isAllowed =
-      allowedOrigins.length === 0 ||
-      allowedOrigins.includes('*') ||
-      allowedOrigins.includes(normalizedOrigin) ||
-      /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(normalizedOrigin);
-
-    if (isAllowed) {
+    const normalized = origin.replace(/\/+$/, '');
+    if (allowedOrigins.has('*') || allowedOrigins.has(normalized)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -57,38 +70,16 @@ app.use((req, res, next) => {
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
     }
   }
-
   if (req.method === 'OPTIONS') {
     return res.sendStatus(204);
   }
   next();
 });
 
-function signSessionToken(payload: { userId: string; role: string; timestamp: number }): string {
-  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(body).digest('base64url');
-  return `${body}.${sig}`;
-}
+app.use(express.json({ limit: '8mb' }));
+app.use(express.urlencoded({ extended: true, limit: '8mb' }));
 
-function verifySessionToken(token: string): { userId: string; role: string; timestamp: number } | null {
-  const parts = token.split('.');
-  if (parts.length !== 2) return null;
-  const [body, sig] = parts;
-  const expectedSig = crypto.createHmac('sha256', AUTH_SECRET).update(body).digest('base64url');
-  const sigBuf = Buffer.from(sig);
-  const expectedBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
-    return null;
-  }
-  return JSON.parse(Buffer.from(body, 'base64url').toString('utf-8'));
-}
-
-// Body parsing with generous limit for camera snapshots
-app.use(express.json({ limit: '25mb' }));
-app.use(express.urlencoded({ extended: true, limit: '25mb' }));
-
-// Request logger for API endpoints
-app.use((req, res, next) => {
+app.use((req, _res, next) => {
   if (req.url.startsWith('/api')) {
     console.log(`[API ${req.method}] ${req.url}`);
   }
@@ -96,66 +87,161 @@ app.use((req, res, next) => {
 });
 
 // ==========================================
-// 0. PRODUCTION HEALTH & LIVENESS PROBES
+// AUTHENTICATION & RBAC MIDDLEWARE
 // ==========================================
-app.get('/api/health', (req: Request, res: Response) => {
+async function resolveAuthUser(req: Request) {
+  const headerToken = req.headers.authorization?.replace(/^Bearer\s+/i, '').trim();
+  const queryToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+  const token = headerToken || queryToken;
+  if (!token) return null;
+
+  const localSession = verifySessionToken(token);
+  if (localSession) {
+    return {
+      id: localSession.userId,
+      email: localSession.email,
+      name: localSession.name,
+      role: localSession.role,
+      siteId: localSession.siteId,
+    };
+  }
+
+  return await store.verifySupabaseAuthToken(token);
+}
+
+async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const user = await resolveAuthUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  req.authUser = user;
+  next();
+}
+
+function requireRole(...roles: UserRole[]) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (!req.authUser) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+    if (!roles.includes(req.authUser.role)) {
+      return res.status(403).json({ error: 'Insufficient permissions for this action' });
+    }
+    next();
+  };
+}
+
+function resolveScopedSiteId(req: AuthenticatedRequest, requestedSiteId?: string): string | undefined {
+  if (!req.authUser) return undefined;
+  if (req.authUser.role === 'super_admin') {
+    return requestedSiteId || undefined;
+  }
+  return req.authUser.siteId || 'site-01';
+}
+
+function sanitizeCameraForClient(cam: Camera): Camera {
+  return {
+    ...cam,
+    rtspUrl: maskRtspUrl(cam.rtspUrl),
+  };
+}
+
+async function dispatchRealtimeNotifications(alert: Alert, snapshotBuf?: Buffer) {
+  try {
+    const settings = await store.getNotifications(alert.siteId);
+    if (settings.telegramEnabled || process.env.TELEGRAM_BOT_TOKEN) {
+      await notificationDispatcher.sendTelegramAlert(
+        {
+          enabled: Boolean(settings.telegramEnabled),
+          botToken: settings.telegramBotToken || '',
+          chatId: settings.telegramChatId || '',
+        },
+        alert,
+        snapshotBuf
+      );
+    }
+    if (settings.webPushEnabled) {
+      const subs = await store.getPushSubscriptions(alert.siteId);
+      if (subs.length > 0) {
+        await notificationDispatcher.sendWebPushToAll(
+          DATA_DIR,
+          subs,
+          {
+            title: `🚨 ${alert.incidentType.replace(/_/g, ' ').toUpperCase()}`,
+            body: `${alert.cameraName}: ${alert.summary}`,
+            url: '/',
+          },
+          (ep) => store.deletePushSubscription(ep)
+        );
+      }
+    }
+  } catch (err) {
+    console.warn('[Notifications] Dispatch error:', err);
+  }
+}
+
+// ==========================================
+// 0. HEALTH & LIVENESS PROBES
+// ==========================================
+app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'healthy',
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.round(process.uptime()),
     memoryUsageMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
     environment: isProduction ? 'production' : 'development',
+    storageMode: store.getMode(),
     ffmpegAvailable: isFfmpegAvailable(),
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
-    dataDir: DATA_DIR,
-    version: '1.2.0-z35',
+    version: '2.0.0-prod',
   });
 });
 
-app.get('/api/ready', (req: Request, res: Response) => {
-  const cameras = db.getCameras();
+app.get('/api/ready', async (_req: Request, res: Response) => {
+  const cameras = await store.getCameras();
   res.json({
     status: 'ready',
-    database: 'connected',
+    storageMode: store.getMode(),
     ffmpegAvailable: isFfmpegAvailable(),
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     camerasCount: cameras.length,
-    activeStreamSessions: streamGateway.getGatewayTelemetry().activeStreamsCount,
   });
 });
 
 // ==========================================
 // 1. AUTHENTICATION & SESSION MANAGEMENT
 // ==========================================
-app.post('/api/auth/login', (req: Request, res: Response) => {
-  const { email, password } = req.body;
-  if (!email) {
-    return res.status(400).json({ error: 'Email is required' });
+app.post('/api/auth/login', async (req: Request, res: Response) => {
+  const { email, password } = req.body || {};
+  if (!email || !password || typeof password !== 'string') {
+    return res.status(400).json({ error: 'Email and password are required' });
   }
 
-  const user = db.findUserByEmail(email);
-  if (!user) {
-    return res.status(401).json({ error: 'User not found with this email' });
+  const user = store.findUserByEmail(String(email).trim());
+  if (!user || !verifyPassword(password, user.password)) {
+    return res.status(401).json({ error: 'Invalid email or password' });
   }
 
-  // Password verification
-  if (user.password && password && user.password !== password) {
-    return res.status(401).json({ error: 'Incorrect password' });
-  }
-
-  // Signed HMAC session token
-  const sessionToken = signSessionToken({ userId: user.id, role: user.role, timestamp: Date.now() });
-  
-  db.createAuditLog({
-    id: `log-${Date.now()}`,
-    timestamp: 'Just now',
-    actorEmail: user.email,
-    actorRole: user.role,
-    action: 'USER_LOGIN',
-    target: user.email,
-    details: `Successful authenticated login as ${user.role}`,
-    ipAddress: req.ip || '127.0.0.1',
+  const sessionToken = signSessionToken({
+    id: user.id,
+    email: user.email,
+    name: user.name,
+    role: user.role,
+    siteId: user.siteId,
   });
+
+  await store.createAuditLog(
+    {
+      id: `log-${Date.now()}`,
+      timestamp: new Date().toLocaleString(),
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'USER_LOGIN',
+      target: user.email,
+      details: `Authenticated login as ${user.role}`,
+      ipAddress: req.ip || '127.0.0.1',
+    },
+    user.siteId
+  );
 
   res.json({
     token: sessionToken,
@@ -170,98 +256,155 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
   });
 });
 
-app.get('/api/auth/me', (req: Request, res: Response) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader) {
-    return res.status(401).json({ error: 'Authentication required' });
+app.post('/api/auth/register', async (req: Request, res: Response) => {
+  const { email, password, name } = req.body || {};
+  if (!email || !password || typeof password !== 'string' || password.length < 8) {
+    return res.status(400).json({ error: 'Valid email and password (min 8 chars) are required' });
+  }
+  const normalizedEmail = String(email).trim().toLowerCase();
+  if (store.findUserByEmail(normalizedEmail)) {
+    return res.status(409).json({ error: 'An account with this email already exists' });
   }
 
-  try {
-    const token = authHeader.replace(/^Bearer\s+/i, '');
-    const decoded = verifySessionToken(token);
-    if (!decoded) {
-      return res.status(401).json({ error: 'Invalid authentication token' });
-    }
-    const user = db.findUserById(decoded.userId);
-    if (!user) return res.status(401).json({ error: 'Session expired' });
-    const { password: _password, ...safeUser } = user;
-    return res.json({ user: safeUser });
-  } catch (err) {
-    return res.status(401).json({ error: 'Invalid authentication token' });
-  }
+  const created = db.createUser({
+    id: `user-${Date.now()}`,
+    email: normalizedEmail,
+    password: hashPassword(password),
+    name: String(name || normalizedEmail.split('@')[0]).slice(0, 80),
+    role: 'customer',
+    siteId: 'site-01',
+  });
+
+  const sessionToken = signSessionToken({
+    id: created.id,
+    email: created.email,
+    name: created.name,
+    role: created.role,
+    siteId: created.siteId,
+  });
+
+  res.status(201).json({
+    token: sessionToken,
+    user: {
+      id: created.id,
+      email: created.email,
+      name: created.name,
+      role: created.role,
+      siteId: created.siteId,
+    },
+  });
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  res.json({ user: req.authUser });
 });
 
 // ==========================================
-// 2. INCIDENTS & ALERTS (CRUD & TRIAGE)
+// 2. INCIDENTS & ALERTS
 // ==========================================
-app.get('/api/alerts', (req: Request, res: Response) => {
-  const siteId = req.query.siteId as string | undefined;
-  const alerts = db.getAlerts(siteId);
+app.get('/api/alerts', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req, req.query.siteId as string | undefined);
+  const alerts = await store.getAlerts(siteId);
   res.json(alerts);
 });
 
-app.post('/api/alerts', (req: Request, res: Response) => {
-  const alertData: Alert = req.body;
-  if (!alertData.id) {
-    alertData.id = `alt-${Date.now()}`;
-  }
-  if (!alertData.timestamp) {
-    alertData.timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  }
+app.post('/api/alerts', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const body = req.body || {};
+  const siteId = resolveScopedSiteId(req, body.siteId) || 'site-01';
+  const alertId = typeof body.id === 'string' && body.id ? body.id : `alt-${Date.now()}`;
 
-  const created = db.createAlert(alertData);
+  const alertData: Alert = {
+    id: alertId,
+    cameraId: String(body.cameraId || 'cam-live'),
+    cameraName: String(body.cameraName || 'Live Camera'),
+    cameraBrand: body.cameraBrand || 'hikvision',
+    siteId,
+    siteName: String(body.siteName || 'Monitored Facility'),
+    timestamp: String(body.timestamp || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })),
+    incidentType: body.incidentType || 'perimeter_intrusion',
+    severity: body.severity || 'high',
+    status: 'new',
+    confidence: Number(body.confidence || 0.9),
+    summary: String(body.summary || 'Security alert detected'),
+    details: String(body.details || ''),
+    suggestedAction: String(body.suggestedAction || 'Review snapshot and verify.'),
+    snapshotUrl: sanitizeSnapshotInput(body.snapshotUrl),
+    boundingBoxes: Array.isArray(body.boundingBoxes) ? body.boundingBoxes : [],
+  };
 
-  db.createAuditLog({
-    id: `log-${Date.now()}`,
-    timestamp: 'Just now',
-    actorEmail: 'agent@edge.local',
-    actorRole: 'customer',
-    action: 'ALERT_CREATED',
-    target: created.incidentType,
-    details: `${created.severity.toUpperCase()} Alert at ${created.cameraName}: ${created.summary}`,
-    ipAddress: req.ip || '127.0.0.1',
-  });
+  const created = await store.createAlert(alertData);
+  await store.createAuditLog(
+    {
+      id: `log-${Date.now()}`,
+      timestamp: new Date().toLocaleString(),
+      actorEmail: req.authUser!.email,
+      actorRole: req.authUser!.role,
+      action: 'ALERT_CREATED',
+      target: created.incidentType,
+      details: `${created.severity.toUpperCase()} Alert at ${created.cameraName}: ${created.summary}`,
+      ipAddress: req.ip || '127.0.0.1',
+    },
+    siteId
+  );
 
+  void dispatchRealtimeNotifications(created);
   res.status(201).json(created);
 });
 
-// SRS Real / False Alarm Feedback Sensitivity Tuning
-app.patch('/api/alerts/:id/triage', (req: Request, res: Response) => {
-  const alertId = req.params.id;
-  const { status, notes, reviewerName } = req.body;
-
+app.patch('/api/alerts/:id/triage', requireAuth, requireRole('super_admin', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const { status, notes, reviewerName } = req.body || {};
   if (!status || !['new', 'real', 'false_alarm', 'resolved'].includes(status)) {
     return res.status(400).json({ error: 'Valid status is required' });
   }
 
   try {
-    const { alert, tunedRule } = db.triageAlert(alertId, status, notes, reviewerName);
+    const siteId = resolveScopedSiteId(req);
+    const result = await store.triageAlert(
+      req.params.id,
+      status,
+      notes,
+      reviewerName || req.authUser!.name,
+      siteId
+    );
 
-    db.createAuditLog({
-      id: `log-${Date.now()}`,
-      timestamp: 'Just now',
-      actorEmail: reviewerName || 'owner@sharma-electronics.com',
-      actorRole: 'customer',
-      action: 'ALERT_TRIAGED',
-      target: alert.id,
-      details: `Marked as ${status.toUpperCase()}${tunedRule ? `. Tuned rule '${tunedRule.name}' sensitivity to ${tunedRule.sensitivity}%` : ''}`,
-      ipAddress: req.ip || '127.0.0.1',
-    });
+    await store.createAuditLog(
+      {
+        id: `log-${Date.now()}`,
+        timestamp: new Date().toLocaleString(),
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'ALERT_TRIAGED',
+        target: result.alert.id,
+        details: `Marked as ${status.toUpperCase()}${result.tunedRule ? `. Tuned rule '${result.tunedRule.name}' sensitivity to ${result.tunedRule.sensitivity}%` : ''}`,
+        ipAddress: req.ip || '127.0.0.1',
+      },
+      result.alert.siteId
+    );
 
-    res.json({ alert, tunedRule });
+    res.json(result);
   } catch (err: any) {
     res.status(404).json({ error: err.message });
   }
 });
 
-// Evidence Integrity Hash (SHA-256 Cryptographic Checksum)
-app.get('/api/alerts/:id/evidence', (req: Request, res: Response) => {
-  const alert = db.getAlerts().find((a) => a.id === req.params.id);
+app.get('/api/alerts/:id/evidence', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req);
+  const alerts = await store.getAlerts(siteId);
+  const alert = alerts.find((a) => a.id === req.params.id);
   if (!alert) return res.status(404).json({ error: 'Alert not found' });
 
-  const rawEvidence = `${alert.id}-${alert.cameraId}-${alert.timestamp}-${alert.incidentType}-${alert.summary}`;
-  const sha256Checksum = crypto.createHash('sha256').update(rawEvidence).digest('hex');
+  const hash = crypto.createHash('sha256');
+  hash.update(`${alert.id}|${alert.cameraId}|${alert.timestamp}|${alert.incidentType}|${alert.summary}|${alert.snapshotUrl}`);
 
+  if (alert.snapshotUrl?.startsWith('/api/snapshots/')) {
+    const fileName = path.basename(alert.snapshotUrl);
+    const fullPath = path.join(DATA_DIR, 'snapshots', fileName);
+    if (fs.existsSync(fullPath)) {
+      hash.update(fs.readFileSync(fullPath));
+    }
+  }
+
+  const sha256Checksum = hash.digest('hex');
   res.json({
     alert,
     sha256Checksum,
@@ -272,44 +415,80 @@ app.get('/api/alerts/:id/evidence', (req: Request, res: Response) => {
 });
 
 // ==========================================
-// 3. CAMERAS & STREAMS (RTSP TEST & BRIDGE)
+// 3. CAMERAS & STREAMS
 // ==========================================
-app.get('/api/cameras', (req: Request, res: Response) => {
-  const siteId = req.query.siteId as string | undefined;
-  res.json(db.getCameras(siteId));
+app.get('/api/cameras', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req, req.query.siteId as string | undefined);
+  const cams = await store.getCameras(siteId);
+  res.json(cams.map(sanitizeCameraForClient));
 });
 
-app.post('/api/cameras', (req: Request, res: Response) => {
-  const cam: Camera = req.body;
-  if (!cam.id) cam.id = `cam-${Date.now()}`;
-  cam.lastHeartbeat = 'Just now';
-  const created = db.createCamera(cam);
+app.post('/api/cameras', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const body = req.body || {};
+  const siteId = resolveScopedSiteId(req, body.siteId) || 'site-01';
+  let validatedRtsp = '';
+  if (body.rtspUrl) {
+    try {
+      validatedRtsp = assertValidRtspUrl(String(body.rtspUrl));
+    } catch (err: any) {
+      return res.status(400).json({ error: err.message });
+    }
+  }
 
-  db.createAuditLog({
-    id: `log-${Date.now()}`,
-    timestamp: 'Just now',
-    actorEmail: 'installer@acuvision.ai',
-    actorRole: 'installer',
-    action: 'CAMERA_ADDED',
-    target: created.name,
-    details: `Added ${created.brand.toUpperCase()} on ${created.ipAddress}:${created.port}`,
-    ipAddress: req.ip || '127.0.0.1',
-  });
+  const cam: Camera = {
+    id: body.id ? String(body.id) : `cam-${Date.now()}`,
+    name: String(body.name || 'Security Camera').slice(0, 100),
+    brand: body.brand || 'hikvision',
+    ipAddress: String(body.ipAddress || '0.0.0.0'),
+    port: Number(body.port || 554),
+    channel: Number(body.channel || 1),
+    streamType: body.streamType === 'main' ? 'main' : 'sub',
+    rtspUrl: validatedRtsp,
+    location: String(body.location || 'Facility'),
+    status: body.status || 'online',
+    resolution: String(body.resolution || '640x360 (sub)'),
+    fps: Number(body.fps || 4),
+    lastHeartbeat: 'Just now',
+    siteId,
+    zonePoints: Array.isArray(body.zonePoints) ? body.zonePoints : [],
+  };
 
-  res.status(201).json(created);
+  const created = await store.createCamera(cam);
+  await store.createAuditLog(
+    {
+      id: `log-${Date.now()}`,
+      timestamp: new Date().toLocaleString(),
+      actorEmail: req.authUser!.email,
+      actorRole: req.authUser!.role,
+      action: 'CAMERA_ADDED',
+      target: created.name,
+      details: `Added ${created.brand.toUpperCase()} camera`,
+      ipAddress: req.ip || '127.0.0.1',
+    },
+    siteId
+  );
+
+  res.status(201).json(sanitizeCameraForClient(created));
 });
 
-app.put('/api/cameras/:id', (req: Request, res: Response) => {
+app.put('/api/cameras/:id', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const updated = db.updateCamera(req.params.id, req.body);
-    res.json(updated);
+    const siteId = resolveScopedSiteId(req);
+    const updates = { ...(req.body || {}) };
+    if (updates.rtspUrl) {
+      updates.rtspUrl = assertValidRtspUrl(String(updates.rtspUrl));
+    }
+    delete updates.siteId;
+    const updated = await store.updateCamera(req.params.id, updates, siteId);
+    res.json(sanitizeCameraForClient(updated));
   } catch (err: any) {
     res.status(404).json({ error: err.message });
   }
 });
 
-app.delete('/api/cameras/:id', (req: Request, res: Response) => {
-  const success = db.deleteCamera(req.params.id);
+app.delete('/api/cameras/:id', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req);
+  const success = await store.deleteCamera(req.params.id, siteId);
   if (success) {
     res.json({ message: 'Camera deleted successfully' });
   } else {
@@ -322,28 +501,32 @@ function parseRtspHostPort(rtspUrl: string): { host: string; port: number; brand
   const isCpPlus = rtspUrl.includes('/cam/realmonitor');
   const brand = isHikvision ? 'Hikvision' : isCpPlus ? 'CP Plus / Dahua' : 'ONVIF Profile S';
 
-  const match = rtspUrl.match(/^rtsp:\/\/(?:[^@]+@)?([a-zA-Z0-9.-]+)(?::([0-9]+))?/);
-  if (!match) {
-    return { host: '', port: 554, brand };
-  }
-  return {
-    host: match[1],
-    port: match[2] ? parseInt(match[2], 10) : 554,
-    brand,
-  };
+  const match = rtspUrl.match(/^rtsps?:\/\/(?:[^@]+@)?([a-zA-Z0-9.-]+)(?::([0-9]+))?/i);
+  if (!match) return { host: '', port: 554, brand };
+  return { host: match[1], port: match[2] ? parseInt(match[2], 10) : 554, brand };
 }
 
-function testRtspTcpConnection(rtspUrl: string): Promise<{ connected: boolean; host: string; port: number; brand: string; latencyMs: number | null; error?: string; message: string }> {
+function testRtspTcpConnection(rtspUrl: string): Promise<{
+  connected: boolean;
+  host: string;
+  port: number;
+  brand: string;
+  latencyMs: number | null;
+  error?: string;
+  message: string;
+}> {
   return new Promise((resolve) => {
-    if (!rtspUrl.startsWith('rtsp://')) {
+    try {
+      assertValidRtspUrl(rtspUrl);
+    } catch (err: any) {
       return resolve({
         connected: false,
         host: '',
         port: 554,
         brand: 'Unknown',
         latencyMs: null,
-        error: 'Invalid stream protocol. Must start with rtsp://',
-        message: 'Protocol validation failed.',
+        error: err.message,
+        message: 'Invalid RTSP URL.',
       });
     }
 
@@ -360,10 +543,20 @@ function testRtspTcpConnection(rtspUrl: string): Promise<{ connected: boolean; h
       });
     }
 
-    // Attempt real TCP connection to the camera IP & port
+    if (isPrivateOrReservedHost(host)) {
+      return resolve({
+        connected: false,
+        host,
+        port,
+        brand,
+        latencyMs: null,
+        error: `Private LAN IP ${host}:${port} is not reachable from the cloud backend. Run the AcuVision Edge Agent on your shop PC or configure a public DDNS/port forward.`,
+        message: 'Private LAN Host',
+      });
+    }
+
     const startTime = Date.now();
     const socket = net.createConnection({ host, port, timeout: 2200 });
-
     socket.on('connect', () => {
       const latencyMs = Date.now() - startTime;
       socket.destroy();
@@ -373,10 +566,9 @@ function testRtspTcpConnection(rtspUrl: string): Promise<{ connected: boolean; h
         port,
         brand,
         latencyMs,
-        message: `RTSP port ${port} is open and responding on ${host} (${latencyMs}ms latency). Sub-stream verified.`,
+        message: `RTSP port ${port} is open and responding on ${host} (${latencyMs}ms latency).`,
       });
     });
-
     socket.on('timeout', () => {
       socket.destroy();
       resolve({
@@ -385,11 +577,10 @@ function testRtspTcpConnection(rtspUrl: string): Promise<{ connected: boolean; h
         port,
         brand,
         latencyMs: null,
-        error: `Network timeout connecting to ${host}:${port}. Verify camera DVR is powered on and edge PC is on the same local subnet (LAN).`,
+        error: `Network timeout connecting to ${host}:${port}.`,
         message: 'TCP Connection Timeout',
       });
     });
-
     socket.on('error', (err: any) => {
       socket.destroy();
       resolve({
@@ -398,78 +589,65 @@ function testRtspTcpConnection(rtspUrl: string): Promise<{ connected: boolean; h
         port,
         brand,
         latencyMs: null,
-        error: `Could not reach ${host}:${port} (${err.code || err.message}). Check DVR IP address and network subnet.`,
+        error: `Could not reach ${host}:${port} (${err.code || err.message}).`,
         message: 'Connection Failed',
       });
     });
   });
 }
 
-// Real RTSP Stream Connection Handshake Test (Existing Camera)
-app.post('/api/cameras/:id/test-rtsp', async (req: Request, res: Response) => {
-  const cam = db.getCameras().find((c) => c.id === req.params.id);
+app.post('/api/cameras/:id/test-rtsp', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req);
+  const cam = (await store.getCameras(siteId)).find((c) => c.id === req.params.id);
   if (!cam) return res.status(404).json({ error: 'Camera not found' });
 
-  const rtspUrl = req.body.rtspUrl || cam.rtspUrl;
+  const rtspUrl = req.body?.rtspUrl || cam.rtspUrl;
   const testResult = await testRtspTcpConnection(rtspUrl);
-  res.json({
-    ...testResult,
-    cameraName: cam.name,
-    streamType: cam.streamType || 'sub',
-  });
+  res.json({ ...testResult, cameraName: cam.name, streamType: cam.streamType || 'sub' });
 });
 
-// Real RTSP Stream Connection Handshake Test (Arbitrary URL from Wizard)
-app.post('/api/test-rtsp-connection', async (req: Request, res: Response) => {
-  const { rtspUrl } = req.body;
-  if (!rtspUrl) {
-    return res.status(400).json({ connected: false, error: 'rtspUrl is required' });
-  }
-
-  const testResult = await testRtspTcpConnection(rtspUrl);
+app.post('/api/test-rtsp-connection', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const { rtspUrl } = req.body || {};
+  if (!rtspUrl) return res.status(400).json({ connected: false, error: 'rtspUrl is required' });
+  const testResult = await testRtspTcpConnection(String(rtspUrl));
   res.json(testResult);
 });
 
-// Camera Tripwire Restricted Zone Persistence
-app.put('/api/cameras/:id/zone', (req: Request, res: Response) => {
-  const { zone_points } = req.body;
+app.put('/api/cameras/:id/zone', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const { zone_points } = req.body || {};
+  if (!Array.isArray(zone_points)) {
+    return res.status(400).json({ error: 'zone_points array is required' });
+  }
   try {
-    const updated = db.updateCamera(req.params.id, { zonePoints: zone_points });
-    res.json({ success: true, camera: updated, zonePoints: zone_points });
+    const siteId = resolveScopedSiteId(req);
+    const updated = await store.updateCamera(req.params.id, { zonePoints: zone_points }, siteId);
+    res.json({ success: true, camera: sanitizeCameraForClient(updated), zonePoints: zone_points });
   } catch (err: any) {
     res.status(404).json({ error: err.message });
   }
 });
 
-// ==========================================
-// CLOUD-DIRECT STREAMING & SETUP (SOLUTION A)
-// ==========================================
+// Snapshots static serving (authenticated via header or query token)
+app.use('/api/snapshots', requireAuth, express.static(path.join(DATA_DIR, 'snapshots')));
 
-// Serve captured snapshot images from disk
-app.use('/api/snapshots', express.static(path.join(DATA_DIR, 'snapshots')));
+const handleLiveStream = async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req);
+  const camera = (await store.getCameras(siteId)).find((c) => c.id === req.params.id);
+  if (!camera) return res.status(404).send('Camera not found');
 
-// Live Browser MJPEG Stream for any camera
-const handleLiveStream = (req: Request, res: Response) => {
-  const camera = db.getCameras().find(c => c.id === req.params.id);
-  if (!camera) {
-    return res.status(404).send('Camera not found');
-  }
-
-  // If real RTSP URL configured without placeholder dots
   if (camera.rtspUrl && !camera.rtspUrl.includes('••••••')) {
-    streamRtspMjpeg(camera.rtspUrl, req, res, camera.name);
+    streamRtspMjpeg(camera.rtspUrl, req, res, camera.name, false);
   } else {
-    // Generate synthetic camera test pattern with camera name and timestamp
-    streamRtspMjpeg(`testsrc=size=640x360:rate=4`, req, res, camera.name);
+    streamRtspMjpeg('testsrc=size=640x360:rate=4', req, res, camera.name, true);
   }
 };
 
-app.get('/api/cameras/:id/live-stream', handleLiveStream);
-app.get('/api/cameras/:id/stream', handleLiveStream);
+app.get('/api/cameras/:id/live-stream', requireAuth, handleLiveStream);
+app.get('/api/cameras/:id/stream', requireAuth, handleLiveStream);
 
-// Live Single Snapshot Grab from RTSP
-app.get('/api/cameras/:id/snapshot', async (req: Request, res: Response) => {
-  const camera = db.getCameras().find(c => c.id === req.params.id);
+app.get('/api/cameras/:id/snapshot', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req);
+  const camera = (await store.getCameras(siteId)).find((c) => c.id === req.params.id);
   if (!camera) return res.status(404).json({ error: 'Camera not found' });
 
   if (camera.rtspUrl && !camera.rtspUrl.includes('••••••')) {
@@ -480,209 +658,78 @@ app.get('/api/cameras/:id/snapshot', async (req: Request, res: Response) => {
     }
   }
 
-  // Fallback to surveillance standby graphic
   const standbySvg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">
-    <rect width="640" height="360" fill="#020617"/>
-    <text x="320" y="165" fill="#38bdf8" font-family="monospace" font-size="15" text-anchor="middle" font-weight="bold">ACUVISION SURVEILLANCE FEED</text>
-    <text x="320" y="195" fill="#64748b" font-family="monospace" font-size="12" text-anchor="middle">Awaiting RTSP Signal / Outbound Connector</text>
+    <rect width="640" height="360" fill="#090D16"/>
+    <text x="320" y="165" fill="#60A5FA" font-family="monospace" font-size="15" text-anchor="middle" font-weight="bold">ACUVISION SURVEILLANCE FEED</text>
+    <text x="320" y="195" fill="#64748B" font-family="monospace" font-size="12" text-anchor="middle">Awaiting RTSP Signal / On-Site Edge Agent</text>
   </svg>`;
   res.setHeader('Content-Type', 'image/svg+xml');
   return res.send(standbySvg);
 });
 
-// Cloud-Direct 5-Min Auto Setup (Hikvision / CP PLUS)
-app.post('/api/cameras/cloud-direct-setup', async (req: Request, res: Response) => {
-  const { brand = 'hikvision', publicIp, port = 554, username = 'admin', password, channel = 1, name, location, siteId = 'site-01' } = req.body;
+app.post('/api/cameras/cloud-direct-setup', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const { brand = 'hikvision', publicIp, port = 554, username = 'admin', password, channel = 1, name, location } = req.body || {};
+  const siteId = resolveScopedSiteId(req, req.body?.siteId) || 'site-01';
 
   if (!publicIp || !password) {
     return res.status(400).json({ success: false, error: 'Public IP / DDNS and DVR password are required.' });
   }
 
-  // Build standardized RTSP sub-stream URL
   let rtspUrl = '';
-  if (brand.toLowerCase() === 'hikvision') {
+  if (String(brand).toLowerCase() === 'hikvision') {
     rtspUrl = `rtsp://${encodeURIComponent(username)}:${encodeURIComponent(password)}@${publicIp}:${port}/Streaming/Channels/${channel}02`;
   } else {
-    // CP PLUS / Dahua standard
     rtspUrl = `rtsp://${encodeURIComponent(username)}:${encodeURIComponent(password)}@${publicIp}:${port}/cam/realmonitor?channel=${channel}&subtype=1`;
   }
 
-  // Test TCP reachability to port 554
-  const tcpTest = await testTcpSocket(publicIp, Number(port), 3500);
+  const tcpTest = await testTcpSocket(String(publicIp), Number(port), 3500);
   if (!tcpTest.ok) {
     return res.status(400).json({
       success: false,
       connected: false,
-      error: `Router port ${port} is closed or unreachable on ${publicIp}.`,
-      hint: `Check that your friend forwarded external port ${port} to the DVR's local IP in the shop Wi-Fi router.`,
-      details: tcpTest.error
+      error: tcpTest.error || `Port ${port} is unreachable on ${publicIp}.`,
     });
   }
 
-  // Attempt live frame capture via FFmpeg
   const snap = await captureRtspSnapshot(rtspUrl, 6000);
-
   const newCamera: Camera = {
     id: `cam-cd-${Date.now()}`,
-    name: name || `${brand.toUpperCase()} Ch-${channel} (${location || 'Shop Front'})`,
+    name: name || `${String(brand).toUpperCase()} Ch-${channel} (${location || 'Shop Front'})`,
     brand: brand as any,
-    ipAddress: publicIp,
+    ipAddress: String(publicIp),
     port: Number(port),
     channel: Number(channel),
     streamType: 'sub',
-    rtspUrl: rtspUrl,
+    rtspUrl,
     location: location || 'Customer Premises',
     status: 'online',
     resolution: '640x360 (sub)',
     fps: 4,
     lastHeartbeat: 'Just now',
-    siteId: siteId,
-    zonePoints: [{ x: 15, y: 25 }, { x: 85, y: 25 }, { x: 85, y: 85 }, { x: 15, y: 85 }]
+    siteId,
+    zonePoints: [{ x: 15, y: 25 }, { x: 85, y: 25 }, { x: 85, y: 85 }, { x: 15, y: 85 }],
   };
 
-  const created = db.createCamera(newCamera);
-
+  const created = await store.createCamera(newCamera);
   res.json({
     success: true,
     connected: true,
     latencyMs: tcpTest.latencyMs,
-    camera: created,
+    camera: sanitizeCameraForClient(created),
     snapshotCaptured: snap.success,
     snapshotBase64: snap.buffer ? `data:image/jpeg;base64,${snap.buffer.toString('base64')}` : undefined,
-    message: `Connected to ${brand.toUpperCase()} on-site camera! Cloud-Direct 24/7 AI detection active.`
+    message: `Connected to ${String(brand).toUpperCase()} camera.`,
   });
 });
 
 // ==========================================
-// PHASE Z21 & Z22: CONTROL PLANE & CONNECTIVITY ABSTRACTION
+// CONNECTOR ENDPOINTS
 // ==========================================
-
-// Get Tenant -> Site -> NVR -> Camera hierarchy
-app.get('/api/control-plane/hierarchy', (req: Request, res: Response) => {
-  const tenantId = (req.query.tenantId as string) || 'org-sharma-group';
-  res.json(controlPlane.getFullHierarchy(tenantId));
-});
-
-// List NVRs for tenant
-app.get('/api/control-plane/nvrs', (req: Request, res: Response) => {
-  const tenantId = req.query.tenantId as string | undefined;
-  res.json(controlPlane.getNvrs(tenantId));
-});
-
-// Register new NVR with Secret Vault encryption
-app.post('/api/control-plane/nvrs', (req: Request, res: Response) => {
-  const { tenantId = 'org-sharma-group', siteId = 'site-01', name, brand = 'hikvision', model, channelsCount = 8, connectivityMode = 'cloud_direct_rtsp', host, port = 554, password, discoveredChannels = [1, 2, 3, 4] } = req.body;
-  if (!name || !host || !password) {
-    return res.status(400).json({ error: 'NVR name, host IP, and admin password are required.' });
-  }
-
-  const created = controlPlane.createNvr({
-    tenantId,
-    siteId,
-    name,
-    brand,
-    model: model || `${brand.toUpperCase()} Series`,
-    channelsCount: Number(channelsCount),
-    connectivityMode,
-    host,
-    port: Number(port),
-    status: 'online',
-    discoveredChannels,
-  }, password);
-
-  res.status(201).json(created);
-});
-
-// Connectivity Modes Registry
-app.get('/api/control-plane/connectivity-modes', (req: Request, res: Response) => {
-  res.json(connectivityRegistry.getAllModes());
-});
-
-// Probe Health via Connectivity Abstraction Layer
-app.post('/api/control-plane/probe-health/:cameraId', async (req: Request, res: Response) => {
-  const camera = db.getCameras().find(c => c.id === req.params.cameraId);
-  if (!camera) return res.status(404).json({ error: 'Camera not found' });
-
-  const provider = connectivityRegistry.getProvider((camera as any).connectivityMode);
-  const telemetry = await provider.probeHealth(camera);
-  res.json(telemetry);
-});
-
-// Scale Simulator (Benchmark sub-50ms indexing for 100 to 10,000+ camera records at ₹0 cost)
-app.post('/api/control-plane/simulate-scale', (req: Request, res: Response) => {
-  const count = Number(req.body.count || 1000);
-  const result = controlPlane.simulateScale(Math.min(count, 10000));
-  res.json(result);
-});
-
-// Fleet Economics Benchmark (Level 0 ₹0 vs Scale Unit Costs)
-app.get('/api/control-plane/economics', (req: Request, res: Response) => {
-  const count = Number(req.query.cams || 10);
-  const economics = controlPlane.getFleetEconomics(count);
-  res.json(economics);
-});
-
-// ==========================================
-// PHASE Z23 & Z24: STREAM GATEWAY & ADAPTIVE MOTION SAMPLING
-// ==========================================
-app.get('/api/stream-gateway/telemetry', (req: Request, res: Response) => {
-  res.json(streamGateway.getGatewayTelemetry());
-});
-
-// ==========================================
-// PHASE Z25 & Z26: AI INFERENCE ENGINE & COST BENCHMARK
-// ==========================================
-app.get('/api/ai-engine/telemetry', (req: Request, res: Response) => {
-  res.json(aiInferenceEngine.getEngineTelemetry());
-});
-
-app.post('/api/ai-engine/benchmark', (req: Request, res: Response) => {
-  res.json(aiInferenceEngine.runLocalBenchmark());
-});
-
-// ==========================================
-// PHASE Z27: TRACKING & TEMPORAL ENGINE
-// ==========================================
-app.get('/api/tracking/active-tracks', (req: Request, res: Response) => {
-  const cameraId = req.query.cameraId as string | undefined;
-  res.json(trackingEngine.getActiveTracks(cameraId));
-});
-
-// ==========================================
-// PHASE Z28: DISTRIBUTED EVENT BUS
-// ==========================================
-app.get('/api/event-bus/telemetry', (req: Request, res: Response) => {
-  res.json(eventBus.getBusTelemetry());
-});
-
-app.get('/api/event-bus/history', (req: Request, res: Response) => {
-  res.json(eventBus.getEventHistory(30));
-});
-
-// ==========================================
-// PHASE Z32: MASS ONBOARDING & 1-CLICK NVR DISCOVERY
-// ==========================================
-app.post('/api/mass-onboarding/discover-nvr', async (req: Request, res: Response) => {
-  const result = await massOnboardingService.discoverAndProvisionNvr(req.body);
-  res.json(result);
-});
-
-app.post('/api/mass-onboarding/bulk-csv', async (req: Request, res: Response) => {
-  const { csvContent } = req.body;
-  if (!csvContent) return res.status(400).json({ error: 'csvContent is required' });
-  const result = await massOnboardingService.bulkCsvImport(csvContent);
-  res.json(result);
-});
-
-// ==========================================
-// ACUVISION SECURE CONNECTOR & SEAMLESS NVR ONBOARDING
-// (CERT-In Compliant, Zero Inbound Ports, Outbound Encrypted TLS)
-// ==========================================
-app.get('/api/connector/status', (req: Request, res: Response) => {
+app.get('/api/connector/status', requireAuth, (_req: Request, res: Response) => {
   res.json(connectorService.getConnectorStatus());
 });
 
-app.post('/api/connector/test-nvr', async (req: Request, res: Response) => {
+app.post('/api/connector/test-nvr', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: Request, res: Response) => {
   try {
     const result = await connectorService.testAndDiscoverNvr(req.body);
     res.json(result);
@@ -691,9 +738,10 @@ app.post('/api/connector/test-nvr', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/connector/provision-cameras', async (req: Request, res: Response) => {
+app.post('/api/connector/provision-cameras', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const result = await connectorService.provisionSelectedCameras(req.body);
+    const siteId = resolveScopedSiteId(req, req.body?.siteId) || 'site-01';
+    const result = await connectorService.provisionSelectedCameras({ ...req.body, siteId });
     res.json(result);
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message || 'Failed to provision cameras.' });
@@ -701,70 +749,17 @@ app.post('/api/connector/provision-cameras', async (req: Request, res: Response)
 });
 
 // ==========================================
-// PHASE Z34 & Z35: OBSERVABILITY & 100K SCALE STRESS TEST
+// 4. SECURITY RULES
 // ==========================================
-app.get('/api/observability/snapshot', (req: Request, res: Response) => {
-  res.json(observabilityService.getObservabilitySnapshot());
+app.get('/api/rules', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req);
+  res.json(await store.getRules(siteId));
 });
 
-app.post('/api/observability/stress-test', (req: Request, res: Response) => {
-  const count = Number(req.body.cameraCount || 10000);
-  const report = observabilityService.runScalabilityStressTest(count);
-  res.json(report);
-});
-
-// ==========================================
-// 3 CRITICAL EXECUTION RISKS GUARDIAN:
-// 1. Bandwidth & Cloud Inference Cost Saver
-// 2. RTSP Stability & Auto-Healing Watchdog
-// 3. Multi-Frame False Alarm Elimination Matrix
-// ==========================================
-app.get('/api/reliability/telemetry', (_req: Request, res: Response) => {
-  res.json({
-    profiles: reliabilityEngine.getIngestionProfiles(),
-    activeProfile: reliabilityEngine.getActiveProfile(),
-    telemetries: reliabilityEngine.getStreamHealthTelemetries(),
-    falseAlarmConfig: reliabilityEngine.getFalseAlarmConfig(),
-    economics: reliabilityEngine.getLiveEconomics(),
-  });
-});
-
-app.post('/api/reliability/profile', (req: Request, res: Response) => {
-  const { profileId } = req.body;
-  if (!['eco', 'standard', 'ultra'].includes(profileId)) {
-    return res.status(400).json({ error: 'Invalid profileId' });
-  }
-  const updated = reliabilityEngine.setProfile(profileId);
-  res.json({ profile: updated, economics: reliabilityEngine.getLiveEconomics() });
-});
-
-app.post('/api/reliability/false-alarm-config', (req: Request, res: Response) => {
-  const updated = reliabilityEngine.updateFalseAlarmConfig(req.body);
-  res.json({ config: updated });
-});
-
-app.post('/api/reliability/simulate-glitch', (req: Request, res: Response) => {
-  const { cameraId } = req.body;
-  const result = reliabilityEngine.simulateNetworkGlitchAndHeal(cameraId || 'cam-01');
-  res.json({ telemetry: result });
-});
-
-app.post('/api/reliability/test-scenario', (req: Request, res: Response) => {
-  const { scenario } = req.body;
-  const result = reliabilityEngine.testFalseAlarmScenario(scenario);
-  res.json(result);
-});
-
-// ==========================================
-// 4. SECURITY RULES ENGINE
-// ==========================================
-app.get('/api/rules', (req: Request, res: Response) => {
-  res.json(db.getRules());
-});
-
-app.put('/api/rules/:id', (req: Request, res: Response) => {
+app.put('/api/rules/:id', requireAuth, requireRole('super_admin', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const updated = db.updateRule(req.params.id, req.body);
+    const siteId = resolveScopedSiteId(req);
+    const updated = await store.updateRule(req.params.id, req.body || {}, siteId);
     res.json(updated);
   } catch (err: any) {
     res.status(404).json({ error: err.message });
@@ -772,26 +767,28 @@ app.put('/api/rules/:id', (req: Request, res: Response) => {
 });
 
 // ==========================================
-// 5. EDGE AGENT INGESTION & HEARTBEAT (SRS)
+// 5. EDGE AGENT INGESTION & HEARTBEAT (Strictly Authenticated)
 // ==========================================
-app.post('/api/agent/heartbeat', (req: Request, res: Response) => {
-  const { siteId, activationCode, fingerprint, cpuUsage, fps } = req.body;
-
-  if (activationCode) {
-    const verify = db.verifyActivationCode(activationCode, fingerprint || 'dev-pc');
-    if (!verify.valid) {
-      return res.status(403).json({ error: verify.error });
-    }
+app.post('/api/agent/heartbeat', async (req: Request, res: Response) => {
+  const { siteId, activationCode, fingerprint, cpuUsage, fps } = req.body || {};
+  if (!activationCode || !fingerprint) {
+    return res.status(403).json({ error: 'activationCode and hardware fingerprint are required' });
   }
 
-  db.recordAgentHeartbeat(siteId || 'site-01', fingerprint || 'default', cpuUsage || 4.2, fps || 4);
+  const verify = await store.verifyActivationCode(String(activationCode), String(fingerprint));
+  if (!verify.valid) {
+    return res.status(403).json({ error: verify.error || 'Unauthorized edge agent' });
+  }
 
-  // Return active rules and cameras to the edge agent
-  const rules = db.getRules().filter((r) => r.enabled);
-  const cameras = db.getCameras(siteId || 'site-01');
+  const targetSiteId = verify.site?.id || siteId || 'site-01';
+  await store.recordAgentHeartbeat(targetSiteId, String(fingerprint), Number(cpuUsage || 0), Number(fps || 4));
+
+  const rules = (await store.getRules(targetSiteId)).filter((r) => r.enabled);
+  const cameras = (await store.getCameras(targetSiteId)).map(sanitizeCameraForClient);
 
   res.json({
     status: 'authorized',
+    siteId: targetSiteId,
     heartbeatIntervalSec: 60,
     activeRulesCount: rules.length,
     cameras,
@@ -799,52 +796,70 @@ app.post('/api/agent/heartbeat', (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/agent/alert', (req: Request, res: Response) => {
-  const { siteId, cameraId, incidentType, confidence, snapshotBase64, boundingBoxes, summary, details } = req.body;
+app.post('/api/agent/alert', async (req: Request, res: Response) => {
+  const { siteId, activationCode, fingerprint, cameraId, cameraName, incidentType, confidence, snapshotBase64, boundingBoxes, summary, details } = req.body || {};
+  if (!activationCode || !fingerprint) {
+    return res.status(403).json({ error: 'activationCode and hardware fingerprint are required' });
+  }
 
-  const cam = db.getCameras().find((c) => c.id === cameraId) || db.getCameras()[0];
-  const site = db.getSites().find((s) => s.id === siteId) || db.getSites()[0];
+  const verify = await store.verifyActivationCode(String(activationCode), String(fingerprint));
+  if (!verify.valid) {
+    return res.status(403).json({ error: verify.error || 'Unauthorized edge agent' });
+  }
+
+  const targetSiteId = verify.site?.id || siteId || 'site-01';
+  const cams = await store.getCameras(targetSiteId);
+  const cam = cams.find((c) => c.id === cameraId);
+
+  let snapBuffer: Buffer | undefined;
+  let safeSnapshot = '';
+  if (typeof snapshotBase64 === 'string' && snapshotBase64.length > 50) {
+    const cleanB64 = snapshotBase64.replace(/^data:image\/\w+;base64,/i, '');
+    snapBuffer = Buffer.from(cleanB64, 'base64');
+    safeSnapshot = `data:image/jpeg;base64,${cleanB64}`;
+  }
 
   const alert: Alert = {
     id: `alt-agent-${Date.now()}`,
-    cameraId: cam?.id || 'cam-01',
-    cameraName: cam?.name || 'Store Camera',
+    cameraId: cam?.id || String(cameraId || 'edge-cam'),
+    cameraName: cam?.name || String(cameraName || 'Edge Camera'),
     cameraBrand: cam?.brand || 'hikvision',
-    siteId: site?.id || 'site-01',
-    siteName: site?.name || 'Sharma Electronics',
+    siteId: targetSiteId,
+    siteName: verify.site?.name || 'Monitored Facility',
     timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     incidentType: incidentType || 'late_night_arrival',
-    severity: incidentType === 'weapon' || incidentType === 'fighting' ? 'critical' : 'high',
+    severity: incidentType === 'weapon' || incidentType === 'fighting' || incidentType === 'fire_smoke' ? 'critical' : 'high',
     status: 'new',
-    confidence: confidence || 0.94,
-    summary: summary || `Edge Agent Detected ${incidentType} at ${cam?.name}`,
-    details: details || `Real-time sub-stream analyzer flagged rule trigger at 4 FPS.`,
-    suggestedAction: 'Review live feed and dispatch on-site guard.',
-    snapshotUrl: snapshotBase64 ? (snapshotBase64.startsWith('data:') ? snapshotBase64 : `data:image/jpeg;base64,${snapshotBase64}`) : '',
-    boundingBoxes: boundingBoxes || [],
+    confidence: Number(confidence || 0.92),
+    summary: String(summary || `Edge Agent Detected ${incidentType}`),
+    details: String(details || 'Edge analyzer flagged rule trigger.'),
+    suggestedAction: 'Review live feed and dispatch security.',
+    snapshotUrl: safeSnapshot,
+    boundingBoxes: Array.isArray(boundingBoxes) ? boundingBoxes : [],
   };
 
-  const created = db.createAlert(alert);
+  const created = await store.createAlert(alert, snapBuffer);
+  void dispatchRealtimeNotifications(created, snapBuffer);
   res.status(201).json({ success: true, alert: created });
 });
 
 // ==========================================
 // 6. AI VISION DETECTOR (GEMINI)
 // ==========================================
-app.post('/api/detect-incident', async (req: Request, res: Response) => {
+app.post('/api/detect-incident', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const { image, incidentHint } = req.body || {};
   try {
     const result = await analyzeSecurityFrame(image || '', incidentHint);
     res.setHeader('Content-Type', 'application/json');
     res.json(result);
   } catch (err: any) {
-    console.error('Detection error:', err);
     res.setHeader('Content-Type', 'application/json');
     res.status(200).json({
       incidentDetected: false,
       incidentType: 'none',
       confidence: 0,
       severity: 'low',
+      analysisError: true,
       summary: 'Analysis temporarily deferred by server.',
       details: err.message || 'Detection failed gracefully',
       suggestedAction: 'Edge motion monitoring continues.',
@@ -853,52 +868,63 @@ app.post('/api/detect-incident', async (req: Request, res: Response) => {
 });
 
 // ==========================================
-// 7. SITES, FLEET & LEADS
+// 7. SITES, LEADS & ACTIVATION CODES
 // ==========================================
-app.get('/api/sites', (req: Request, res: Response) => {
-  res.json(db.getSites());
+app.get('/api/sites', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req);
+  res.json(await store.getSites(siteId));
 });
 
-app.put('/api/sites/:id', (req: Request, res: Response) => {
+app.put('/api/sites/:id', requireAuth, requireRole('super_admin'), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const updated = db.updateSite(req.params.id, req.body);
+    const updated = await store.updateSite(req.params.id, req.body || {});
     res.json(updated);
   } catch (err: any) {
     res.status(404).json({ error: err.message });
   }
 });
 
-app.get('/api/leads', (req: Request, res: Response) => {
-  res.json(db.getLeads());
+app.get('/api/leads', requireAuth, requireRole('super_admin', 'installer'), async (req: AuthenticatedRequest, res: Response) => {
+  const installerFilter = req.authUser!.role === 'installer' ? req.authUser!.id : undefined;
+  res.json(await store.getLeads(installerFilter));
 });
 
-app.post('/api/leads', (req: Request, res: Response) => {
-  const lead: any = req.body;
-  lead.id = `lead-${Date.now()}`;
-  lead.createdAt = new Date().toISOString().slice(0, 10);
-  lead.status = 'pending_verification';
-  const created = db.createLead(lead);
-  res.status(201).json(created);
+app.post('/api/leads', requireAuth, requireRole('super_admin', 'installer'), async (req: AuthenticatedRequest, res: Response) => {
+  const body = req.body || {};
+  const lead = {
+    id: `lead-${Date.now()}`,
+    installerId: req.authUser!.id,
+    installerName: req.authUser!.name,
+    customerName: String(body.customerName || ''),
+    phone: String(body.phone || ''),
+    siteType: body.siteType || 'retail_shop',
+    cameraCount: Number(body.cameraCount || 4),
+    brand: body.brand || 'hikvision',
+    status: 'pending' as const,
+    monthlyCommission: Number(body.cameraCount || 4) * 75,
+    notes: String(body.notes || ''),
+    createdAt: new Date().toISOString().slice(0, 10),
+  };
+  res.status(201).json(await store.createLead(lead));
 });
 
-app.patch('/api/leads/:id', (req: Request, res: Response) => {
+app.patch('/api/leads/:id', requireAuth, requireRole('super_admin'), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const updated = db.updateLead(req.params.id, req.body);
-    res.json(updated);
+    res.json(await store.updateLead(req.params.id, req.body || {}));
   } catch (err: any) {
     res.status(404).json({ error: err.message });
   }
 });
 
-// Activation Codes (Super Admin only)
-app.get('/api/activation-codes', (req: Request, res: Response) => {
-  res.json(db.getActivationCodes());
+app.get('/api/activation-codes', requireAuth, requireRole('super_admin'), async (_req: AuthenticatedRequest, res: Response) => {
+  res.json(await store.getActivationCodes());
 });
 
-app.post('/api/activation-codes', (req: Request, res: Response) => {
-  const { siteId, maxCameras } = req.body;
-  const site = db.getSites().find((s) => s.id === siteId) || db.getSites()[0];
-  const randomSuffix = Math.random().toString(36).substring(2, 6).toUpperCase();
+app.post('/api/activation-codes', requireAuth, requireRole('super_admin'), async (req: AuthenticatedRequest, res: Response) => {
+  const { siteId } = req.body || {};
+  const sites = await store.getSites();
+  const site = sites.find((s) => s.id === siteId) || sites[0];
+  const randomSuffix = crypto.randomBytes(2).toString('hex').toUpperCase();
   const codeStr = `ACU-${site.id.replace('site-', 'SIT').toUpperCase()}-${Date.now().toString().slice(-4)}-${randomSuffix}`;
 
   const newCode = {
@@ -906,77 +932,175 @@ app.post('/api/activation-codes', (req: Request, res: Response) => {
     code: codeStr,
     siteId: site.id,
     siteName: site.name,
-    maxCameras: maxCameras || site.cameraCount || 4,
+    installerId: req.authUser!.id,
     createdAt: new Date().toISOString().slice(0, 10),
     expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
-    installerId: 'installer-01',
     status: 'available' as const,
   };
 
-  const created = db.createActivationCode(newCode);
-  res.status(201).json(created);
+  res.status(201).json(await store.createActivationCode(newCode));
 });
 
-app.delete('/api/activation-codes/:id', (req: Request, res: Response) => {
-  const success = db.revokeActivationCode(req.params.id);
-  res.json({ success });
+app.delete('/api/activation-codes/:id', requireAuth, requireRole('super_admin'), async (req: AuthenticatedRequest, res: Response) => {
+  res.json({ success: await store.revokeActivationCode(req.params.id) });
 });
 
 // ==========================================
-// 8. AUDIT LOGS, NOTIFICATIONS, VEHICLES & SOS
+// 8. AUDIT LOGS, NOTIFICATIONS, TELEGRAM, PUSH, VEHICLES, SUSPECTS, SOS
 // ==========================================
-app.get('/api/audit-logs', (req: Request, res: Response) => {
-  res.json(db.getAuditLogs());
+app.get('/api/audit-logs', requireAuth, requireRole('super_admin', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req);
+  res.json(await store.getAuditLogs(siteId));
 });
 
-app.get('/api/notifications', (req: Request, res: Response) => {
-  res.json(db.getNotifications());
+app.get('/api/notifications', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req) || 'site-01';
+  const settings = await store.getNotifications(siteId);
+  res.json({
+    ...settings,
+    telegramBotToken: settings.telegramBotToken ? `••••${settings.telegramBotToken.slice(-6)}` : '',
+  });
 });
 
-app.put('/api/notifications', (req: Request, res: Response) => {
-  res.json(db.updateNotifications(req.body));
+app.put('/api/notifications', requireAuth, requireRole('super_admin', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req) || 'site-01';
+  const updates = { ...(req.body || {}) };
+  if (typeof updates.telegramBotToken === 'string' && updates.telegramBotToken.startsWith('••••')) {
+    delete updates.telegramBotToken;
+  }
+  const updated = await store.updateNotifications(updates, siteId);
+  res.json({
+    ...updated,
+    telegramBotToken: updated.telegramBotToken ? `••••${updated.telegramBotToken.slice(-6)}` : '',
+  });
 });
 
-// Web Push Subscription & Dispatch Endpoints
-app.post('/api/push/subscribe', (req: Request, res: Response) => {
-  const { siteId, subscription } = req.body;
-  console.log(`[WebPush] Stored subscription for site: ${siteId}`);
-  res.json({ success: true, message: 'Push subscription stored' });
+app.post('/api/notifications/test-telegram', requireAuth, requireRole('super_admin', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req) || 'site-01';
+  const settings = await store.getNotifications(siteId);
+  const botToken = req.body?.botToken && !String(req.body.botToken).startsWith('••••') ? String(req.body.botToken) : settings.telegramBotToken || '';
+  const chatId = req.body?.chatId ? String(req.body.chatId) : settings.telegramChatId || '';
+
+  const result = await notificationDispatcher.sendTelegramAlert(
+    { enabled: true, botToken, chatId },
+    {
+      incidentType: 'perimeter_intrusion',
+      severity: 'high',
+      cameraName: 'Test Verification',
+      siteName: 'AcuVision AI',
+      summary: 'Telegram instant alert channel is connected and working.',
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      confidence: 1,
+      snapshotUrl: '',
+    }
+  );
+  if (!result.ok) {
+    return res.status(400).json({ success: false, error: result.error });
+  }
+  res.json({ success: true, message: 'Test alert sent to Telegram!' });
 });
 
-app.post('/api/push/test', (req: Request, res: Response) => {
-  res.json({ success: true, message: 'Web Push test event dispatched' });
+app.get('/api/push/vapid-public-key', requireAuth, (_req: Request, res: Response) => {
+  res.json({ publicKey: notificationDispatcher.getVapidPublicKey(DATA_DIR) });
 });
 
-app.get('/api/vehicles', (req: Request, res: Response) => {
-  res.json(db.getVehicles());
+app.post('/api/push/subscribe', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const { subscription } = req.body || {};
+  const siteId = resolveScopedSiteId(req, req.body?.siteId) || 'site-01';
+  if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
+    return res.status(400).json({ error: 'Valid PushSubscription object is required' });
+  }
+  await store.upsertPushSubscription({
+    id: `push-${Date.now()}`,
+    siteId,
+    endpoint: subscription.endpoint,
+    p256dh: subscription.keys.p256dh,
+    auth: subscription.keys.auth,
+  });
+  res.json({ success: true, message: 'Web Push subscription saved' });
 });
 
-app.post('/api/vehicles', (req: Request, res: Response) => {
-  const veh: any = req.body;
-  veh.id = `veh-${Date.now()}`;
-  veh.timestamp = 'Just now';
-  res.status(201).json(db.createVehicle(veh));
+app.post('/api/push/test', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req) || 'site-01';
+  const subs = await store.getPushSubscriptions(siteId);
+  const result = await notificationDispatcher.sendWebPushToAll(
+    DATA_DIR,
+    subs,
+    {
+      title: '🚨 AcuVision AI Test Alert',
+      body: 'Browser push notifications are configured and working.',
+      url: '/',
+    },
+    (ep) => store.deletePushSubscription(ep)
+  );
+  res.json({ success: true, ...result });
 });
 
-app.get('/api/suspects', (req: Request, res: Response) => {
-  res.json(db.getSuspects());
+app.get('/api/vehicles', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req);
+  res.json(await store.getVehicles(siteId));
 });
 
-app.post('/api/suspects', (req: Request, res: Response) => {
-  const sus: any = req.body;
-  sus.id = `sus-${Date.now()}`;
-  res.status(201).json(db.createSuspect(sus));
+app.post('/api/vehicles', requireAuth, requireRole('super_admin', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const body = req.body || {};
+  const siteId = resolveScopedSiteId(req, body.siteId) || 'site-01';
+  const veh = {
+    id: `veh-${Date.now()}`,
+    plateNumber: String(body.plateNumber || '').toUpperCase().slice(0, 24),
+    vehicleType: body.vehicleType || 'car',
+    status: body.status || 'whitelisted',
+    timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    confidence: Number(body.confidence || 0.98),
+    location: String(body.location || 'Main Gate'),
+    notes: String(body.notes || ''),
+    snapshotUrl: sanitizeSnapshotInput(body.snapshotUrl),
+    siteId,
+  };
+  res.status(201).json(await store.createVehicle(veh));
 });
 
-// 1-Click Multi-Channel SOS Broadcast
-app.post('/api/sos/broadcast', (req: Request, res: Response) => {
-  const { siteId, channels } = req.body;
-  const site = db.getSites().find((s) => s.id === siteId) || db.getSites()[0];
+app.delete('/api/vehicles/:id', requireAuth, requireRole('super_admin', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req);
+  res.json({ success: await store.deleteVehicle(req.params.id, siteId) });
+});
+
+app.get('/api/suspects', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req);
+  res.json(await store.getSuspects(siteId));
+});
+
+app.post('/api/suspects', requireAuth, requireRole('super_admin', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const body = req.body || {};
+  const siteId = resolveScopedSiteId(req, body.siteId) || 'site-01';
+  const sus = {
+    id: `sus-${Date.now()}`,
+    alias: String(body.alias || 'Unknown Person').slice(0, 80),
+    riskLevel: body.riskLevel || 'watch',
+    disguiseType: String(body.disguiseType || 'None'),
+    pastIncidentsCount: Number(body.pastIncidentsCount || 1),
+    totalLossAmount: String(body.totalLossAmount || '₹0'),
+    lastSeenDate: String(body.lastSeenDate || new Date().toISOString().slice(0, 10)),
+    lastSeenCamera: String(body.lastSeenCamera || 'Store Camera'),
+    notes: String(body.notes || ''),
+    snapshotUrl: sanitizeSnapshotInput(body.snapshotUrl),
+    siteId,
+  };
+  res.status(201).json(await store.createSuspect(sus));
+});
+
+app.delete('/api/suspects/:id', requireAuth, requireRole('super_admin', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req);
+  res.json({ success: await store.deleteSuspect(req.params.id, siteId) });
+});
+
+app.post('/api/sos/broadcast', requireAuth, requireRole('super_admin', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req, req.body?.siteId) || 'site-01';
+  const sites = await store.getSites(siteId);
+  const site = sites[0] || { id: siteId, name: 'Monitored Facility' };
 
   const sosAlert: Alert = {
     id: `alt-sos-${Date.now()}`,
-    cameraId: 'cam-01',
+    cameraId: 'all-channels',
     cameraName: 'All Channels',
     cameraBrand: 'hikvision',
     siteId: site.id,
@@ -986,32 +1110,35 @@ app.post('/api/sos/broadcast', (req: Request, res: Response) => {
     severity: 'critical',
     status: 'new',
     confidence: 1.0,
-    summary: `🚨 1-CLICK EMERGENCY SOS TRIGGERED at ${site.name}`,
-    details: `Manual panic button activated by store operator. Dispatched to Police 112, 110dB sirens, and merchant group.`,
-    suggestedAction: 'Immediate police intervention and perimeter lockdown.',
+    summary: `🚨 EMERGENCY SOS TRIGGERED at ${site.name}`,
+    details: 'Manual panic SOS activated by operator. Dispatched to configured Telegram & Web Push channels.',
+    suggestedAction: 'Contact local authorities (112) and verify live camera feeds immediately.',
     snapshotUrl: '',
   };
 
-  db.createAlert(sosAlert);
-  db.createAuditLog({
-    id: `log-${Date.now()}`,
-    timestamp: 'Just now',
-    actorEmail: 'operator@acuvision.ai',
-    actorRole: 'customer',
-    action: 'EMERGENCY_SOS_BROADCAST',
-    target: site.name,
-    details: `Dispatched panic SOS: Police (112), Fire, Local 110dB Siren`,
-    ipAddress: req.ip || '127.0.0.1',
-  });
+  const created = await store.createAlert(sosAlert);
+  await store.createAuditLog(
+    {
+      id: `log-${Date.now()}`,
+      timestamp: new Date().toLocaleString(),
+      actorEmail: req.authUser!.email,
+      actorRole: req.authUser!.role,
+      action: 'EMERGENCY_SOS_BROADCAST',
+      target: site.name,
+      details: 'Triggered SOS alert and dispatched Telegram / Web Push notifications',
+      ipAddress: req.ip || '127.0.0.1',
+    },
+    site.id
+  );
 
-  res.json({ success: true, alert: sosAlert });
+  await dispatchRealtimeNotifications(created);
+  res.json({ success: true, alert: created });
 });
 
 // ==========================================
-// 9. VITE DEV MIDDLEWARE & PRODUCTION STATIC
+// 9. ERROR BOUNDARY & SERVER STARTUP
 // ==========================================
-// Global Error Boundary Middleware
-app.use((err: any, req: Request, res: Response, next: any) => {
+app.use((err: any, req: Request, res: Response, _next: NextFunction) => {
   console.error(`[Unhandled Server Error] ${req.method} ${req.url}:`, err);
   if (!res.headersSent) {
     res.status(500).json({
@@ -1036,7 +1163,7 @@ async function startServer() {
     console.log('[Server] Mounted Vite development middleware');
   } else if (hasFrontendDist) {
     app.use(express.static(distPath));
-    app.get('*', (req: Request, res: Response) => {
+    app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
     console.log(`[Server] Serving production static files from ${distPath}`);
@@ -1045,6 +1172,7 @@ async function startServer() {
       res.json({
         service: 'AcuVision AI Backend API & RTSP Stream Engine',
         status: 'running',
+        storageMode: store.getMode(),
         health: '/api/health',
         ready: '/api/ready',
       });
@@ -1054,21 +1182,20 @@ async function startServer() {
 
   const server = app.listen(Number(PORT), '0.0.0.0', () => {
     console.log(`=======================================================`);
-    console.log(` AcuVision AI Production Full-Stack Server Running`);
+    console.log(` AcuVision AI Production Server Running`);
     console.log(` URL: http://0.0.0.0:${PORT}`);
-    console.log(` Mode: ${isProduction ? 'PRODUCTION' : 'DEVELOPMENT'}${backendOnly ? ' (BACKEND_ONLY)' : ''}`);
-    console.log(` Database: Persistent JSON Store (${DATA_DIR})`);
-    console.log(` FFmpeg: ${isFfmpegAvailable() ? 'READY' : 'NOT FOUND (using test fallback only if available)'}`);
+    console.log(` Storage: ${store.getMode().toUpperCase()} (${DATA_DIR})`);
+    console.log(` FFmpeg: ${isFfmpegAvailable() ? 'READY' : 'NOT FOUND'}`);
     console.log(` Gemini Vision: ${process.env.GEMINI_API_KEY ? 'CONFIGURED' : 'NOT SET'}`);
     console.log(`=======================================================`);
-    
-    // Start background 24/7 Cloud-Direct Anomaly & Stream Monitor
+
     cloudAnomalyEngine.start();
   });
 
   const gracefulShutdown = (signal: string) => {
     console.log(`[Server] Received ${signal}. Gracefully stopping streams and closing server...`);
     cloudAnomalyEngine.stop();
+    shutdownAllStreams();
     server.close(() => {
       console.log('[Server] HTTP server closed cleanly.');
       process.exit(0);

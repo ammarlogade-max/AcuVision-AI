@@ -1,4 +1,5 @@
 import { GoogleGenAI, Type } from '@google/genai';
+import { assertSafeHttpImageUrl } from './security.ts';
 
 export interface DetectionResult {
   incidentDetected: boolean;
@@ -34,10 +35,11 @@ export async function analyzeSecurityFrame(
   let cleanBase64 = '';
   let mimeType = 'image/jpeg';
 
-  // Check if an HTTP URL was sent
+  // Check if an HTTP URL was sent (block internal/private SSRF targets)
   if (base64Image.startsWith('http://') || base64Image.startsWith('https://')) {
     try {
-      const response = await fetch(base64Image);
+      const safeUrl = assertSafeHttpImageUrl(base64Image);
+      const response = await fetch(safeUrl.toString());
       if (response.ok) {
         const arrayBuffer = await response.arrayBuffer();
         cleanBase64 = Buffer.from(arrayBuffer).toString('base64');
@@ -45,9 +47,9 @@ export async function analyzeSecurityFrame(
       } else {
         return getNeutralDetection('Failed to fetch remote camera frame snapshot');
       }
-    } catch (err) {
-      console.warn('Failed to fetch image URL for Gemini analysis:', err);
-      return getNeutralDetection('Failed to fetch remote camera frame snapshot');
+    } catch (err: any) {
+      console.warn('Blocked or failed image URL fetch for Gemini analysis:', err?.message);
+      return getNeutralDetection(err?.message || 'Failed to fetch remote camera frame snapshot');
     }
   } else {
     // Data URI or raw base64 string

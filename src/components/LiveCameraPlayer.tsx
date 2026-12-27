@@ -111,6 +111,23 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
     }
   }, [selectedCameraId, cameras]);
 
+  // Clean up webcam MediaStream & blob object URLs on unmount
+  useEffect(() => {
+    return () => {
+      stopWebcam();
+      if (autoScanTimerRef.current) clearInterval(autoScanTimerRef.current);
+      if (videoScanTimerRef.current) clearInterval(videoScanTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (uploadedVideoUrl && uploadedVideoUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(uploadedVideoUrl);
+      }
+    };
+  }, [uploadedVideoUrl]);
+
   // Stop streams when switching modes
   useEffect(() => {
     if (feedMode !== 'webcam') {
@@ -333,7 +350,8 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
         if (activeCamera) {
           try {
             const snapRes = await apiFetch(`/api/cameras/${activeCamera.id}/snapshot`);
-            if (snapRes.ok) {
+            const ctype = snapRes.headers.get('content-type') || '';
+            if (snapRes.ok && (ctype.includes('image/jpeg') || ctype.includes('image/png'))) {
               const blob = await snapRes.blob();
               base64Image = await new Promise((resolve) => {
                 const reader = new FileReader();
@@ -342,29 +360,36 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
               });
             }
           } catch {
-            // fallback to canvas capture
+            // handled below
           }
         }
-        if (!base64Image && ipStreamVideoRef.current) {
+        if (!base64Image && ipStreamVideoRef.current && ipStreamVideoRef.current.readyState >= 2 && ipStreamVideoRef.current.videoWidth > 0) {
           const v = ipStreamVideoRef.current;
+          const scale = Math.min(1, 960 / v.videoWidth);
           const canvas = document.createElement('canvas');
-          canvas.width = v.videoWidth || 640;
-          canvas.height = v.videoHeight || 360;
+          canvas.width = Math.round(v.videoWidth * scale);
+          canvas.height = Math.round(v.videoHeight * scale);
           const ctx = canvas.getContext('2d');
           if (ctx) {
             try {
               ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
-              base64Image = canvas.toDataURL('image/jpeg', 0.85);
+              base64Image = canvas.toDataURL('image/jpeg', 0.8);
             } catch {
-              ctx.fillStyle = '#0f172a';
-              ctx.fillRect(0, 0, canvas.width, canvas.height);
-              ctx.fillStyle = '#38bdf8';
-              ctx.font = '14px monospace';
-              ctx.fillText(`Live IP Stream: ${ipStreamName}`, 40, 170);
-              ctx.fillText(`Analyzing live camera stream for security incidents...`, 40, 200);
-              base64Image = canvas.toDataURL('image/jpeg', 0.85);
+              base64Image = '';
             }
           }
+        }
+        if (!base64Image) {
+          setLastDetection({
+            incidentDetected: false,
+            incidentType: 'none',
+            confidence: 0,
+            severity: 'low',
+            analysisError: true,
+            summary: 'Live IP stream snapshot unavailable.',
+            details: 'Camera has no reachable RTSP frame yet. Connect a public RTSP feed, run the Edge Agent, or test with Device Webcam / Video Upload.',
+          });
+          return;
         }
       }
 
@@ -654,7 +679,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
           <>
             {activeCamera ? (
               <img
-                src={apiUrl(`/api/cameras/${activeCamera.id}/live-stream`)}
+                src={apiUrl(`/api/cameras/${activeCamera.id}/live-stream`, true)}
                 alt={activeCamera.name}
                 className="w-full h-full object-contain"
                 onError={() => {
@@ -1197,6 +1222,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
             <div className="relative">
               <input
                 type="range"
+                aria-label="Video playback position"
                 min={0}
                 max={videoDuration || 100}
                 step={0.1}
@@ -1205,13 +1231,34 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
                 className="w-full accent-indigo-500 h-2 bg-slate-800 rounded-lg cursor-pointer"
               />
             </div>
+
+            {videoTimelineEvents.length > 0 && (
+              <div className="pt-2 space-y-1.5">
+                <div className="text-[11px] font-semibold text-slate-300">
+                  Flagged Incident Timestamps (click to jump):
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {videoTimelineEvents.map((bm) => (
+                    <button
+                      key={bm.id}
+                      type="button"
+                      onClick={() => jumpToVideoTime(bm.timestampSeconds)}
+                      className="px-2.5 py-1 rounded-lg bg-rose-950/70 hover:bg-rose-900 border border-rose-700 text-rose-200 font-mono text-[11px] flex items-center gap-1.5 transition-colors"
+                    >
+                      <span className="font-bold">{bm.formattedTime}</span>
+                      <span className="capitalize">{bm.incidentType.replace(/_/g, ' ')}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
 
       {/* Live AI Detection Assessment Card */}
       {lastDetection && (
-        <div className="p-4 border-t border-slate-800 bg-slate-950/70 text-xs space-y-2">
+        <div aria-live="polite" className="p-4 border-t border-slate-800 bg-slate-950/70 text-xs space-y-2">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <span className="font-semibold text-slate-200">AI Assessment Result:</span>

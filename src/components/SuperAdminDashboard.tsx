@@ -67,7 +67,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         <div className="flex items-center gap-2 text-xs">
           <span className="text-emerald-400 font-mono flex items-center gap-1.5 bg-emerald-950/40 px-2.5 py-1 rounded border border-emerald-800/60">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-            Supabase DB Nominal (₹0 Free Tier)
+            Admin Control Active
           </span>
         </div>
       </div>
@@ -131,8 +131,10 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
             <div className="p-4 bg-slate-900 border border-slate-800 rounded-xl">
               <span className="text-xs text-slate-400">Total Active Customer Sites</span>
-              <div className="text-2xl font-bold font-mono text-slate-100 mt-1">{sites.length} / 10</div>
-              <div className="text-[11px] text-emerald-400 mt-1">Phase 1 Target: 10 paying sites</div>
+              <div className="text-2xl font-bold font-mono text-slate-100 mt-1">{sites.length}</div>
+              <div className="text-[11px] text-emerald-400 mt-1">
+                {sites.filter((s) => s.status === 'active').length} active · {sites.filter((s) => s.status === 'suspended').length} suspended
+              </div>
             </div>
 
             <div className="p-4 bg-slate-900 border border-slate-800 rounded-xl">
@@ -420,7 +422,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
               >
                 <div className="flex items-start gap-3">
                   <img
-                    src={apiUrl(item.snapshotUrl)}
+                    src={apiUrl(item.snapshotUrl, true)}
                     alt={item.incidentType}
                     className="w-20 h-14 object-cover rounded bg-black border border-slate-800"
                   />

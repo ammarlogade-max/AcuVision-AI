@@ -4,7 +4,8 @@ import {
   Send, DollarSign, Laptop, RefreshCw, Radio, KeyRound, 
   Sliders, ChevronRight, Check, X, FileText
 } from 'lucide-react';
-import { CustomerSite, InstallerLead, Camera } from '../types/index.ts';
+import { CustomerSite, InstallerLead } from '../types/index.ts';
+import { apiFetch } from '../utils/api.ts';
 
 interface InstallerDashboardProps {
   sites: CustomerSite[];
@@ -63,13 +64,34 @@ export const InstallerDashboard: React.FC<InstallerDashboardProps> = ({
     setTimeout(() => setLeadSuccessMsg(false), 3000);
   };
 
-  const handleTestDvrStream = () => {
+  const [wizardTestMessage, setWizardTestMessage] = useState<string>('');
+  const [wizardTestError, setWizardTestError] = useState<string>('');
+
+  const handleTestDvrStream = async () => {
     setWizardTesting(true);
     setWizardTestSuccess(false);
-    setTimeout(() => {
+    setWizardTestMessage('');
+    setWizardTestError('');
+    try {
+      const subPath = wizardCameraBrand === 'hikvision' ? '/Streaming/Channels/102' : '/cam/realmonitor?channel=1&subtype=1';
+      const rtspUrl = `rtsp://${encodeURIComponent(wizardUsername)}:${encodeURIComponent(wizardPassword)}@${wizardDvrIp.trim()}:554${subPath}`;
+      const res = await apiFetch('/api/test-rtsp-connection', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rtspUrl }),
+      });
+      const data = await res.json();
+      if (data.connected) {
+        setWizardTestSuccess(true);
+        setWizardTestMessage(data.message || `RTSP port 554 open (${data.latencyMs}ms)`);
+      } else {
+        setWizardTestError(data.error || 'Could not reach DVR RTSP port.');
+      }
+    } catch (err: any) {
+      setWizardTestError(err?.message || 'Connection test failed');
+    } finally {
       setWizardTesting(false);
-      setWizardTestSuccess(true);
-    }, 1500);
+    }
   };
 
   const handleCompleteInstall = () => {
@@ -82,9 +104,14 @@ export const InstallerDashboard: React.FC<InstallerDashboardProps> = ({
     }, 2000);
   };
 
-  // Commission calculations (Partner Earnings)
-  const totalCommissionEarned = 2450;
-  const pendingPayout = 850;
+  // Real commission calculation from approved/installed leads
+  const totalCommissionEarned = leads
+    .filter((l) => l.status === 'approved' || l.status === 'installed')
+    .reduce((acc, l) => acc + (l.monthlyCommission || 0), 0);
+  const pendingPayout = leads
+    .filter((l) => l.status === 'pending')
+    .reduce((acc, l) => acc + (l.monthlyCommission || 0), 0);
+  const totalSiteCameras = sites.reduce((acc, s) => acc + (s.cameraCount || 0), 0);
 
   return (
     <div className="space-y-6">
@@ -115,7 +142,7 @@ export const InstallerDashboard: React.FC<InstallerDashboardProps> = ({
       </div>
 
       {/* Tabs */}
-      <div className="flex items-center gap-1 border-b border-slate-800 pb-2 text-xs font-medium">
+      <div className="flex items-center gap-1 border-b border-slate-800 pb-2 text-xs font-medium overflow-x-auto whitespace-nowrap">
         <button
           onClick={() => setActiveTab('fleet')}
           className={`px-3 py-1.5 rounded-lg transition-colors ${
@@ -161,13 +188,15 @@ export const InstallerDashboard: React.FC<InstallerDashboardProps> = ({
             </div>
             <div className="p-4 bg-slate-900 border border-slate-800 rounded-xl">
               <span className="text-xs text-slate-400">Total Cameras Monitored</span>
-              <div className="text-2xl font-bold font-mono text-slate-100 mt-1">18 Channels</div>
+              <div className="text-2xl font-bold font-mono text-slate-100 mt-1">{totalSiteCameras} Channels</div>
               <div className="text-[11px] text-slate-500 mt-1">Hikvision & CP Plus DVRs</div>
             </div>
             <div className="p-4 bg-slate-900 border border-slate-800 rounded-xl">
-              <span className="text-xs text-slate-400">Avg. False Alarm Rate</span>
-              <div className="text-2xl font-bold font-mono text-slate-100 mt-1">3.4%</div>
-              <div className="text-[11px] text-slate-400 mt-1">Well within 5% SLA threshold</div>
+              <span className="text-xs text-slate-400">Approved Leads</span>
+              <div className="text-2xl font-bold font-mono text-slate-100 mt-1">
+                {leads.filter((l) => l.status === 'approved' || l.status === 'installed').length}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-1">{leads.filter((l) => l.status === 'pending').length} pending approval</div>
             </div>
           </div>
 
@@ -315,7 +344,7 @@ export const InstallerDashboard: React.FC<InstallerDashboardProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-slate-300 font-medium mb-1">Local DVR / NVR IP Address</label>
                   <input
@@ -340,7 +369,7 @@ export const InstallerDashboard: React.FC<InstallerDashboardProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-slate-300 font-medium mb-1">Read-Only Username</label>
                   <input
@@ -388,11 +417,16 @@ export const InstallerDashboard: React.FC<InstallerDashboardProps> = ({
                   Connecting to {wizardDvrIp}:554 with read-only user '{wizardUsername}'. Sub-stream verifies 4 fps frame extraction.
                 </p>
 
-                <div className="flex items-center justify-between pt-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
                   {wizardTestSuccess ? (
                     <div className="flex items-center gap-2 text-emerald-400 font-medium">
                       <CheckCircle className="w-4 h-4" />
-                      <span>RTSP Handshake Succeeded! (Ping: 12ms · 640x360 @ 4fps)</span>
+                      <span>{wizardTestMessage || 'RTSP Handshake Succeeded!'}</span>
+                    </div>
+                  ) : wizardTestError ? (
+                    <div className="flex items-center gap-2 text-amber-400 font-medium max-w-md">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>{wizardTestError}</span>
                     </div>
                   ) : wizardTesting ? (
                     <div className="flex items-center gap-2 text-indigo-400">
@@ -515,7 +549,7 @@ export const InstallerDashboard: React.FC<InstallerDashboardProps> = ({
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-slate-300 font-medium mb-1">Phone Number</label>
                 <input
@@ -542,7 +576,7 @@ export const InstallerDashboard: React.FC<InstallerDashboardProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-slate-300 font-medium mb-1">Camera Count</label>
                 <input

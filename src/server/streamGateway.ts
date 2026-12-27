@@ -1,6 +1,7 @@
 import { spawn, ChildProcess } from 'child_process';
-import { Camera, HealthTelemetry } from '../types/index.ts';
+import { Camera } from '../types/index.ts';
 import { FFMPEG_BIN } from './cloudDirectStreamer.ts';
+import { assertValidRtspUrl, isPrivateOrReservedHost } from './security.ts';
 
 export interface StreamConsumer {
   id: string;
@@ -81,11 +82,24 @@ export class StreamGateway {
 
   private startIngestion(session: ManagedStreamSession, camera: Camera): void {
     session.status = 'connecting';
-    const isSynthetic = !session.rtspUrl || session.rtspUrl.includes('••••••') || session.rtspUrl.startsWith('testsrc');
+    const isSynthetic = !session.rtspUrl || session.rtspUrl.includes('••••••') || session.rtspUrl === 'testsrc=size=640x360:rate=4';
 
-    const inputArgs = isSynthetic
-      ? ['-f', 'lavfi', '-i', 'testsrc=size=640x360:rate=4']
-      : ['-rtsp_transport', 'tcp', '-analyzeduration', '1000000', '-probesize', '1000000', '-i', session.rtspUrl];
+    let inputArgs: string[];
+    if (isSynthetic) {
+      inputArgs = ['-f', 'lavfi', '-i', 'testsrc=size=640x360:rate=4'];
+    } else {
+      try {
+        const validUrl = assertValidRtspUrl(session.rtspUrl);
+        if (isPrivateOrReservedHost(new URL(validUrl).hostname)) {
+          session.status = 'failed';
+          return;
+        }
+        inputArgs = ['-rtsp_transport', 'tcp', '-analyzeduration', '1000000', '-probesize', '1000000', '-i', validUrl];
+      } catch {
+        session.status = 'failed';
+        return;
+      }
+    }
 
     const args = [
       ...inputArgs,
@@ -107,6 +121,9 @@ export class StreamGateway {
 
       proc.stdout.on('data', (chunk: Buffer) => {
         session.lastFrameTimestamp = Date.now();
+        if (bufferAccumulator.length > 2 * 1024 * 1024) {
+          bufferAccumulator = Buffer.alloc(0);
+        }
         bufferAccumulator = Buffer.concat([bufferAccumulator, chunk]);
 
         // Detect JPEG frame boundary (0xFFD8 to 0xFFD9)

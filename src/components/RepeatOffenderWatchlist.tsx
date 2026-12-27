@@ -1,12 +1,7 @@
-import React, { useState } from 'react';
-import { 
-  UserX, ShieldAlert, Eye, Plus, Search, Filter, 
-  AlertTriangle, CheckCircle2, Share2, Volume2, Clock, 
-  MapPin, Tag, Scissors, Sparkles, MessageSquare
-} from 'lucide-react';
-import { playSecurityTone } from '../utils/audioAlert.ts';
-import { AppLanguage, TRANSLATIONS, speakNotification } from '../utils/language.ts';
-import { apiUrl } from '../utils/api.ts';
+import React, { useState, useEffect } from 'react';
+import { UserX, Plus, Search, Eye, Trash2, ShieldAlert, X } from 'lucide-react';
+import { AppLanguage } from '../utils/language.ts';
+import { apiCreateSuspect, apiDeleteSuspect, apiFetchSuspects, apiUrl } from '../utils/api.ts';
 
 export interface SuspectProfile {
   id: string;
@@ -21,310 +16,291 @@ export interface SuspectProfile {
   snapshotUrl: string;
 }
 
-export const INITIAL_SUSPECTS: SuspectProfile[] = [];
-
 interface RepeatOffenderWatchlistProps {
   language?: AppLanguage;
 }
 
-export const RepeatOffenderWatchlist: React.FC<RepeatOffenderWatchlistProps> = ({
-  language = 'en',
-}) => {
-  const [suspects, setSuspects] = useState<SuspectProfile[]>(INITIAL_SUSPECTS);
-  const [searchQuery, setSearchQuery] = useState('');
+export const RepeatOffenderWatchlist: React.FC<RepeatOffenderWatchlistProps> = () => {
+  const [suspects, setSuspects] = useState<SuspectProfile[]>([]);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [isLoading, setIsLoading] = useState(true);
   const [selectedSuspect, setSelectedSuspect] = useState<SuspectProfile | null>(null);
-  const [isAddOpen, setIsAddOpen] = useState(false);
+  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+
   const [newAlias, setNewAlias] = useState('');
+  const [newDisguise, setNewDisguise] = useState('Face Mask / Scarf');
+  const [newRisk, setNewRisk] = useState<'high' | 'critical' | 'watch'>('high');
   const [newNotes, setNewNotes] = useState('');
-  const [newRisk, setNewRisk] = useState<'watch' | 'high' | 'critical'>('high');
-  const [shareSuccessMessage, setShareSuccessMessage] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
 
-  const t = TRANSLATIONS[language];
+  useEffect(() => {
+    apiFetchSuspects()
+      .then((rows) => setSuspects(rows || []))
+      .catch(() => {})
+      .finally(() => setIsLoading(false));
+  }, []);
 
-  const filteredSuspects = suspects.filter((s) => 
-    s.alias.toLowerCase().includes(searchQuery.toLowerCase()) ||
-    s.notes.toLowerCase().includes(searchQuery.toLowerCase()) ||
-    s.disguiseType.toLowerCase().includes(searchQuery.toLowerCase())
+  const filtered = suspects.filter(
+    (s) =>
+      s.alias.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      s.disguiseType.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      s.notes.toLowerCase().includes(searchTerm.toLowerCase())
   );
 
-  const handleAddSuspect = (e: React.FormEvent) => {
+  const handleAddSuspect = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newAlias.trim()) return;
-
-    const newProfile: SuspectProfile = {
-      id: `sus-${Date.now()}`,
-      alias: newAlias,
-      riskLevel: newRisk,
-      disguiseType: 'Custom Marked Profile',
-      pastIncidentsCount: 1,
-      totalLossAmount: 'Flagged Watchlist',
-      lastSeenDate: 'Just now',
-      lastSeenCamera: 'Cam 01: Retail Counter',
-      notes: newNotes || 'Added by store security staff.',
-      snapshotUrl: '',
-    };
-
-    setSuspects([newProfile, ...suspects]);
-    setNewAlias('');
-    setNewNotes('');
-    setIsAddOpen(false);
-
-    speakNotification(
-      language === 'hi' 
-        ? `नया संदिग्ध प्रोफाइल ${newProfile.alias} वॉचलिस्ट में दर्ज कर लिया गया है।` 
-        : `Suspect profile ${newProfile.alias} saved to active watchlist.`,
-      language
-    );
+    setIsSaving(true);
+    try {
+      const created = await apiCreateSuspect({
+        alias: newAlias.trim(),
+        riskLevel: newRisk,
+        disguiseType: newDisguise,
+        pastIncidentsCount: 1,
+        totalLossAmount: '₹0',
+        lastSeenDate: new Date().toISOString().slice(0, 10),
+        lastSeenCamera: 'Store Camera',
+        notes: newNotes.trim() || 'Added to facility watchlist.',
+        snapshotUrl: '',
+      });
+      setSuspects((prev) => [created, ...prev]);
+      setNewAlias('');
+      setNewNotes('');
+      setIsAddModalOpen(false);
+    } finally {
+      setIsSaving(false);
+    }
   };
 
-  const handleShareWithMerchants = (suspect: SuspectProfile) => {
-    setShareSuccessMessage(`Suspect details for ${suspect.alias} broadcast to Mumbai Merchant Security WhatsApp Network!`);
-    playSecurityTone('radar');
-    setTimeout(() => setShareSuccessMessage(''), 4500);
+  const handleDelete = async (id: string) => {
+    const ok = await apiDeleteSuspect(id);
+    if (ok) {
+      setSuspects((prev) => prev.filter((s) => s.id !== id));
+      if (selectedSuspect?.id === id) setSelectedSuspect(null);
+    }
   };
 
   return (
-    <div className="space-y-6 animate-in fade-in duration-200">
-      
-      {/* Header Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-4 p-5 bg-gradient-to-r from-slate-900 via-rose-950/20 to-slate-900 border border-slate-800 rounded-2xl">
-        <div className="flex items-center gap-3.5">
-          <div className="w-12 h-12 rounded-xl bg-rose-600/20 border border-rose-500/30 flex items-center justify-center text-rose-400 shrink-0">
-            <UserX className="w-6 h-6" />
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 p-4 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl">
+        <div className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-lg bg-rose-600/10 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+            <UserX className="w-5 h-5" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
-              <h2 className="text-lg font-bold text-slate-100">
-                {language === 'hi' ? 'फेज 4: आदतन चोर वॉचलिस्ट व मुखौटा पहचान' : 'Phase 4: Repeat Shoplifter Watchlist & Disguise Detection'}
-              </h2>
-              <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-rose-950 text-rose-300 border border-rose-800">
-                LOSS PREVENTION
-              </span>
-            </div>
-            <p className="text-xs text-slate-400 mt-0.5">
-              {language === 'hi'
-                ? 'दुकान में पहले चोरी कर चुके अपराधियों और संदिग्ध नकाबपोश लोगों की स्वचालित पहचान।'
-                : 'Defends retail merchandise against repeat offenders and flags indoor disguise anomalies (sunglasses + mask + deep hood).'}
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white">Suspect Watchlist</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {suspects.length} {suspects.length === 1 ? 'profile' : 'profiles'} saved to your facility database.
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => setIsAddOpen(true)}
-            className="flex items-center gap-1.5 px-4 py-2 text-xs font-bold rounded-xl bg-rose-600 hover:bg-rose-500 text-white transition-colors shadow-md shadow-rose-600/30"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Add Known Suspect</span>
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => setIsAddModalOpen(true)}
+          className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5"
+        >
+          <Plus className="w-4 h-4" />
+          <span>Add Suspect</span>
+        </button>
       </div>
 
-      {shareSuccessMessage && (
-        <div className="p-3 bg-emerald-950 border border-emerald-800 text-emerald-300 text-xs rounded-xl flex items-center gap-2 animate-in fade-in">
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-          <span>{shareSuccessMessage}</span>
-        </div>
-      )}
-
-      {/* Search Bar */}
-      <div className="relative max-w-md">
-        <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
+      <div className="relative">
+        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
         <input
           type="text"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Search suspects by alias, disguise, or notes..."
-          className="w-full bg-slate-900 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+          value={searchTerm}
+          onChange={(e) => setSearchTerm(e.target.value)}
+          placeholder="Search watchlist by alias, disguise, or notes..."
+          className="w-full pl-9 pr-4 py-2.5 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
         />
       </div>
 
-      {/* Suspect Cards Grid */}
-      {filteredSuspects.length === 0 ? (
-        <div className="p-8 text-center bg-slate-900 border border-slate-800 rounded-2xl text-slate-400 text-xs space-y-2">
-          <UserX className="w-8 h-8 text-slate-500 mx-auto opacity-60" />
-          <div className="font-semibold text-slate-300">Watchlist is Clear</div>
-          <p className="text-[11px] text-slate-500 max-w-sm mx-auto">
-            No suspect profiles registered yet. Use '+ Register Suspect' to mark known shoplifters or repeat offenders for real-time camera alerts.
+      {isLoading ? (
+        <div className="p-8 text-center text-xs text-slate-500">Loading watchlist...</div>
+      ) : filtered.length === 0 ? (
+        <div className="p-8 text-center bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl space-y-1">
+          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">No Watchlist Entries</div>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Click <strong>Add Suspect</strong> to record a known repeat offender or suspicious individual.
           </p>
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filteredSuspects.map((suspect) => (
-          <div
-            key={suspect.id}
-            className="p-4 bg-slate-900 border border-slate-800 rounded-2xl space-y-3.5 hover:border-slate-700 transition-colors shadow-md flex flex-col justify-between"
-          >
-            <div className="space-y-3">
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-10 h-10 rounded-xl bg-slate-950 border border-slate-800 overflow-hidden shrink-0">
-                    <img
-                      src={apiUrl(suspect.snapshotUrl)}
-                      alt={suspect.alias}
-                      className="w-full h-full object-cover"
-                    />
+          {filtered.map((suspect) => (
+            <div
+              key={suspect.id}
+              className="p-4 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl space-y-3 flex flex-col justify-between"
+            >
+              <div className="space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {suspect.snapshotUrl ? (
+                      <img
+                        src={apiUrl(suspect.snapshotUrl, true)}
+                        alt={suspect.alias}
+                        className="w-10 h-10 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-10 h-10 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-500 shrink-0">
+                        <UserX className="w-4 h-4" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <h3 className="font-bold text-slate-900 dark:text-slate-100 text-xs truncate">{suspect.alias}</h3>
+                      <span className="text-[11px] text-slate-500 font-mono">{suspect.lastSeenDate}</span>
+                    </div>
                   </div>
-                  <div>
-                    <h3 className="font-bold text-slate-100 text-sm">{suspect.alias}</h3>
-                    <span className="text-[10px] text-slate-400">{suspect.lastSeenDate}</span>
-                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
+                      suspect.riskLevel === 'critical'
+                        ? 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300'
+                        : suspect.riskLevel === 'high'
+                        ? 'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {suspect.riskLevel}
+                  </span>
                 </div>
 
-                <span className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold ${
-                  suspect.riskLevel === 'critical'
-                    ? 'bg-rose-950 text-rose-300 border border-rose-800 animate-pulse'
-                    : suspect.riskLevel === 'high'
-                    ? 'bg-amber-950 text-amber-300 border border-amber-800'
-                    : 'bg-slate-800 text-slate-300'
-                }`}>
-                  {suspect.riskLevel.toUpperCase()} RISK
-                </span>
+                <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                  <span className="font-semibold">Pattern:</span> {suspect.disguiseType}
+                </div>
+                <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">{suspect.notes}</p>
               </div>
 
-              <div className="p-2.5 bg-slate-950 rounded-xl border border-slate-800 text-xs space-y-1">
-                <div className="flex justify-between text-[11px]">
-                  <span className="text-slate-400">Disguise Profile:</span>
-                  <span className="text-amber-300 font-semibold">{suspect.disguiseType}</span>
-                </div>
-                <div className="flex justify-between text-[11px]">
-                  <span className="text-slate-400">Thefts Recorded:</span>
-                  <span className="text-rose-400 font-bold font-mono">{suspect.pastIncidentsCount} Times</span>
-                </div>
-                <div className="flex justify-between text-[11px]">
-                  <span className="text-slate-400">Total Loss Caused:</span>
-                  <span className="text-slate-200 font-bold font-mono">{suspect.totalLossAmount}</span>
-                </div>
+              <div className="pt-2.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+                <button
+                  type="button"
+                  onClick={() => setSelectedSuspect(suspect)}
+                  className="flex items-center gap-1 text-blue-600 dark:text-blue-400 font-medium hover:underline"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Details</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDelete(suspect.id)}
+                  aria-label={`Remove ${suspect.alias}`}
+                  className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
               </div>
-
-              <p className="text-xs text-slate-300 leading-relaxed">{suspect.notes}</p>
             </div>
+          ))}
+        </div>
+      )}
 
-            <div className="pt-3 border-t border-slate-800 flex items-center justify-between gap-2 text-xs">
-              <button
-                onClick={() => setSelectedSuspect(suspect)}
-                className="flex items-center gap-1 text-slate-400 hover:text-white"
-              >
-                <Eye className="w-3.5 h-3.5" />
-                <span>View Evidence</span>
-              </button>
-
-              <button
-                onClick={() => handleShareWithMerchants(suspect)}
-                className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-950 hover:bg-emerald-900 border border-emerald-800 text-emerald-300 rounded-lg font-semibold transition-colors"
-                title="Share profile with neighboring market WhatsApp security group"
-              >
-                <Share2 className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Share with Merchants</span>
-              </button>
-            </div>
-          </div>
-        ))}
-      </div>
-    )}
-
-      {/* Suspect Evidence Modal */}
       {selectedSuspect && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-sm p-4 animate-in fade-in">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-xl w-full p-5 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-              <div className="flex items-center gap-2">
-                <ShieldAlert className="w-5 h-5 text-rose-400" />
-                <h3 className="font-bold text-slate-100 text-sm">{selectedSuspect.alias} — Incident Record</h3>
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl max-w-md w-full p-5 space-y-3 text-xs">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 font-bold text-sm text-slate-900 dark:text-white">
+                <ShieldAlert className="w-4 h-4 text-rose-500" />
+                <span>{selectedSuspect.alias}</span>
               </div>
               <button
+                type="button"
                 onClick={() => setSelectedSuspect(null)}
-                className="text-xs text-slate-400 hover:text-white px-2 py-1 rounded bg-slate-800"
+                aria-label="Close suspect details"
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
               >
-                Close
+                <X className="w-4 h-4" />
               </button>
             </div>
-
-            <div className="aspect-video bg-black rounded-xl overflow-hidden border border-slate-800 relative">
-              <img
-                src={apiUrl(selectedSuspect.snapshotUrl)}
-                alt="Suspect Snapshot"
-                className="w-full h-full object-cover"
-              />
-              <div className="absolute top-2 left-2 px-2.5 py-1 bg-rose-950/90 text-rose-300 font-mono text-[10px] font-bold rounded border border-rose-800">
-                AI MATCH: {selectedSuspect.alias}
-              </div>
-            </div>
-
-            <div className="text-xs text-slate-300 space-y-2">
-              <div className="font-semibold text-slate-200">Incident Narrative:</div>
-              <p className="leading-relaxed">{selectedSuspect.notes}</p>
-            </div>
+            {selectedSuspect.snapshotUrl && (
+              <img src={apiUrl(selectedSuspect.snapshotUrl, true)} alt={selectedSuspect.alias} className="w-full rounded-lg object-cover max-h-56" />
+            )}
+            <p className="text-slate-700 dark:text-slate-300">{selectedSuspect.notes}</p>
           </div>
         </div>
       )}
 
-      {/* Add Suspect Modal */}
-      {isAddOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-sm p-4 animate-in fade-in">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
-            <h3 className="font-bold text-slate-100 text-base">Register Known Shoplifter / Suspect</h3>
-            <p className="text-xs text-slate-400">
-              Store camera feeds will trigger high-priority alerts when this person or disguise is detected.
-            </p>
-
-            <form onSubmit={handleAddSuspect} className="space-y-4 text-xs">
+      {isAddModalOpen && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl max-w-md w-full p-5 space-y-4 text-xs">
+            <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-slate-800">
+              <h3 className="font-bold text-sm text-slate-900 dark:text-white">Add Suspect to Watchlist</h3>
+              <button
+                type="button"
+                onClick={() => setIsAddModalOpen(false)}
+                aria-label="Close add suspect modal"
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleAddSuspect} className="space-y-3">
               <div>
-                <label className="block text-slate-300 font-medium mb-1">Suspect Alias / Description</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Alias / Description</label>
                 <input
                   type="text"
+                  required
                   value={newAlias}
                   onChange={(e) => setNewAlias(e.target.value)}
-                  placeholder="e.g. Red Cap Shoplifter or Person with Black Bag"
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-slate-100 focus:outline-none focus:border-indigo-500"
-                  required
+                  placeholder="e.g. Black Hoodie Shoplifter"
+                  className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#090d16] border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100"
                 />
               </div>
-
-              <div>
-                <label className="block text-slate-300 font-medium mb-1">Threat Risk Level</label>
-                <select
-                  value={newRisk}
-                  onChange={(e) => setNewRisk(e.target.value as any)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-slate-200"
-                >
-                  <option value="critical">🔴 Critical (Immediate Alarm & Voice Warning)</option>
-                  <option value="high">🟡 High (Staff Alert Notification)</option>
-                  <option value="watch">⚪ Watch Only (Quiet Tracking)</option>
-                </select>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Disguise / Pattern</label>
+                  <select
+                    value={newDisguise}
+                    onChange={(e) => setNewDisguise(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#090d16] border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="Face Mask / Scarf">Face Mask / Scarf</option>
+                    <option value="Helmet Visor">Helmet Visor</option>
+                    <option value="Hoodie / Cap">Hoodie / Cap</option>
+                    <option value="None">Unmasked / Clear Face</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Risk Level</label>
+                  <select
+                    value={newRisk}
+                    onChange={(e) => setNewRisk(e.target.value as any)}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#090d16] border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="critical">Critical</option>
+                    <option value="high">High</option>
+                    <option value="watch">Watch</option>
+                  </select>
+                </div>
               </div>
-
               <div>
-                <label className="block text-slate-300 font-medium mb-1">Modus Operandi / Past Theft Details</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Notes</label>
                 <textarea
+                  rows={3}
                   value={newNotes}
                   onChange={(e) => setNewNotes(e.target.value)}
-                  placeholder="Describe previous theft behavior, preferred aisle, or accomplice details..."
-                  rows={3}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-slate-100 focus:outline-none focus:border-indigo-500"
+                  placeholder="Describe incident or distinguishing features..."
+                  className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#090d16] border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100"
                 />
               </div>
-
-              <div className="flex items-center justify-end gap-2 pt-2">
+              <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setIsAddOpen(false)}
-                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl"
+                  onClick={() => setIsAddModalOpen(false)}
+                  className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-rose-600 hover:bg-rose-500 text-white font-bold rounded-xl shadow-md shadow-rose-600/30"
+                  disabled={isSaving}
+                  className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold"
                 >
-                  Save to Watchlist
+                  {isSaving ? 'Saving...' : 'Save Entry'}
                 </button>
               </div>
             </form>
           </div>
         </div>
       )}
-
     </div>
   );
 };

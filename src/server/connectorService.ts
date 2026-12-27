@@ -1,11 +1,19 @@
 import crypto from 'crypto';
 import net from 'net';
 import { db } from './db.ts';
+import { isPrivateOrReservedHost } from './security.ts';
 import { Camera, SecurityRule } from '../types/index.ts';
 
 function probeHostTcp(host: string, port: number = 554, timeoutMs = 2500): Promise<{ reachable: boolean; latencyMs?: number; error?: string }> {
   return new Promise((resolve) => {
-    const isPrivateIp = /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|127\.0\.0\.1|localhost)/.test(host.trim());
+    const trimmed = (host || '').trim();
+    const isPrivateIp = isPrivateOrReservedHost(trimmed);
+    if (isPrivateIp) {
+      return resolve({
+        reachable: false,
+        error: `Private LAN IP ${trimmed}:${port} is unreachable from cloud server. Private IP addresses (192.168.x.x, 10.x.x.x) exist only within your local shop router/Wi-Fi and cannot be reached by a remote cloud web server without running the AcuVision Edge Agent on your shop PC, or configuring a public IP / port forward.`,
+      });
+    }
     const startTime = Date.now();
     const socket = new net.Socket();
     let isFinished = false;
@@ -25,14 +33,7 @@ function probeHostTcp(host: string, port: number = 554, timeoutMs = 2500): Promi
       if (!isFinished) {
         isFinished = true;
         socket.destroy();
-        if (isPrivateIp) {
-          resolve({ 
-            reachable: false, 
-            error: `Private LAN IP ${host}:${port} is unreachable from cloud server. Private IP addresses (192.168.x.x, 10.x.x.x) exist only within your local shop router/Wi-Fi and cannot be reached by a remote cloud web server without an AcuVision Local Bridge Agent running on your PC, or a public IP / port forward. Use your Real Device Webcam / Phone Camera to test live anomaly detection right away.` 
-          });
-        } else {
-          resolve({ reachable: false, error: `Connection timed out connecting to ${host}:${port}. Verify NVR is online and port ${port} is open.` });
-        }
+        resolve({ reachable: false, error: `Connection timed out connecting to ${trimmed}:${port}. Verify NVR is online and port ${port} is open.` });
       }
     });
 
@@ -40,19 +41,12 @@ function probeHostTcp(host: string, port: number = 554, timeoutMs = 2500): Promi
       if (!isFinished) {
         isFinished = true;
         socket.destroy();
-        if (isPrivateIp) {
-          resolve({ 
-            reachable: false, 
-            error: `Cannot reach private LAN IP ${host}:${port} (${err.message}). Local private addresses (192.168.x.x) cannot be routed over the public internet. Use your Real Device Webcam / Mobile Camera, a public RTSP stream, or upload a CCTV video file.` 
-          });
-        } else {
-          resolve({ reachable: false, error: `Failed to connect to ${host}:${port}: ${err.message}` });
-        }
+        resolve({ reachable: false, error: `Failed to connect to ${trimmed}:${port}: ${err.message}` });
       }
     });
 
     try {
-      socket.connect(port, host);
+      socket.connect(port, trimmed);
     } catch (e: any) {
       if (!isFinished) {
         isFinished = true;

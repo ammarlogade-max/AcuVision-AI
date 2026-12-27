@@ -87,7 +87,7 @@ export const ViewerDashboard: React.FC<ViewerDashboardProps> = ({ alerts }) => {
           >
             <div className="flex items-start gap-4">
               <div className="w-24 h-16 rounded-lg overflow-hidden bg-black shrink-0 relative border border-slate-800">
-                <img src={apiUrl(alert.snapshotUrl)} alt={alert.incidentType} className="w-full h-full object-cover" />
+                <img src={apiUrl(alert.snapshotUrl, true)} alt={alert.incidentType} className="w-full h-full object-cover" />
               </div>
 
               <div className="space-y-1 text-xs">
@@ -141,7 +141,7 @@ export const ViewerDashboard: React.FC<ViewerDashboardProps> = ({ alerts }) => {
             </div>
 
             <div className="aspect-video bg-black rounded-lg overflow-hidden border border-slate-800 relative">
-              <img src={apiUrl(selectedAlert.snapshotUrl)} alt="" className="w-full h-full object-contain" />
+              <img src={apiUrl(selectedAlert.snapshotUrl, true)} alt="" className="w-full h-full object-contain" />
             </div>
 
             <div className="p-3 bg-slate-950 rounded-lg border border-slate-800 space-y-1">

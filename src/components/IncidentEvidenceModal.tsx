@@ -1,138 +1,130 @@
-import React from 'react';
-import { 
-  X, Printer, Download, ShieldAlert, FileText, CheckCircle2, 
-  MapPin, Clock, Camera, AlertTriangle, Hash, Stamp 
-} from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { X, Printer, FileText, Camera, ShieldCheck } from 'lucide-react';
 import { Alert } from '../types/index.ts';
-import { apiUrl } from '../utils/api.ts';
+import { apiGetAlertEvidence, apiUrl } from '../utils/api.ts';
 
 interface IncidentEvidenceModalProps {
   alert: Alert;
   onClose: () => void;
 }
 
-export const IncidentEvidenceModal: React.FC<IncidentEvidenceModalProps> = ({
-  alert,
-  onClose,
-}) => {
-  const caseId = `ACU-EVD-${alert.id.replace(/[^0-9]/g, '').slice(-6) || '849102'}`;
+export const IncidentEvidenceModal: React.FC<IncidentEvidenceModalProps> = ({ alert, onClose }) => {
+  const [sha256Hash, setSha256Hash] = useState<string>('Verifying SHA-256...');
+  const caseId = `ACU-EVD-${alert.id.replace(/[^0-9]/g, '').slice(-6) || '000001'}`;
   const currentDate = new Date().toLocaleDateString('en-IN', {
     day: '2-digit',
     month: 'short',
     year: 'numeric',
   });
 
-  const handlePrint = () => {
-    window.print();
-  };
+  useEffect(() => {
+    apiGetAlertEvidence(alert.id)
+      .then((res) => {
+        if (res?.evidenceChecksum) setSha256Hash(res.evidenceChecksum);
+      })
+      .catch(() => setSha256Hash('LOCAL-SNAPSHOT-UNVERIFIED'));
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [alert.id, onClose]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm overflow-y-auto">
-      <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-3xl w-full max-h-[90vh] overflow-y-auto shadow-2xl animate-in zoom-in-95">
-        
-        {/* Top Control Bar */}
-        <div className="sticky top-0 z-10 flex items-center justify-between px-3.5 sm:px-6 py-3 sm:py-4 bg-slate-950 border-b border-slate-800 gap-2">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="evidence-modal-title"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-xs overflow-y-auto"
+    >
+      <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 rounded-xl max-w-3xl w-full max-h-[92vh] overflow-y-auto shadow-2xl">
+        <div className="sticky top-0 z-10 flex items-center justify-between px-4 sm:px-6 py-3.5 bg-slate-50 dark:bg-[#0d1320] border-b border-slate-200 dark:border-slate-800 gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="p-1.5 bg-rose-950 text-rose-400 rounded-lg border border-rose-800 shrink-0">
+            <div className="p-1.5 bg-rose-600/10 text-rose-600 dark:text-rose-400 rounded-lg shrink-0">
               <FileText className="w-4 h-4" />
             </div>
             <div className="min-w-0">
-              <h3 className="font-bold text-slate-100 text-xs sm:text-sm truncate">
-                Incident Evidence Docket (FIR & Insurance)
+              <h3 id="evidence-modal-title" className="font-bold text-slate-900 dark:text-slate-100 text-xs sm:text-sm truncate">
+                Incident Evidence Docket
               </h3>
-              <p className="text-[10px] sm:text-[11px] text-slate-400 font-mono">Ref: {caseId}</p>
+              <p className="text-[11px] text-slate-500 font-mono">Ref: {caseId}</p>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <button
-              onClick={handlePrint}
-              className="flex items-center justify-center gap-1.5 px-3 py-2 min-h-[38px] bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold shadow-sm transition-colors"
-              title="Print or Save as PDF"
+              type="button"
+              onClick={() => window.print()}
+              className="px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1.5"
             >
               <Printer className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Print / Save PDF</span>
-              <span className="sm:hidden">Print</span>
+              <span>Print / PDF</span>
             </button>
             <button
+              type="button"
               onClick={onClose}
-              className="flex items-center justify-center min-w-[38px] min-h-[38px] text-slate-300 hover:text-white rounded-xl bg-slate-800 border border-slate-700/60 transition-colors"
-              title="Close Docket"
-              aria-label="Close"
+              aria-label="Close evidence docket"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        {/* Printable Formal Docket Document */}
-        <div className="p-4 sm:p-6 md:p-8 space-y-4 sm:space-y-6 text-slate-200 text-xs bg-slate-900">
-          
-          {/* Header Banner */}
-          <div className="flex items-start justify-between border-b-2 border-slate-700 pb-4">
-            <div className="space-y-1">
-              <div className="text-xl font-black tracking-tight text-white flex items-center gap-2">
-                <span>ACUVISION AI SURVEILLANCE SYSTEMS</span>
+        <div className="p-5 sm:p-6 space-y-5 text-xs text-slate-800 dark:text-slate-200">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-4">
+            <div>
+              <div className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-blue-600" />
+                <span>AcuVision AI Incident Report</span>
               </div>
-              <p className="text-[11px] text-slate-400">
-                Automated Incident Forensic Audit & Electronic Record Certificate
-              </p>
-              <p className="text-[10px] text-slate-500">
-                Generated compliant with Indian Evidence Act (Sec 65B) for Digital CCTV Records
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Cryptographic Integrity Hash: <span className="font-mono text-slate-700 dark:text-slate-300">{sha256Hash}</span>
               </p>
             </div>
-
-            <div className="text-right font-mono text-[11px] space-y-0.5">
-              <div className="text-rose-400 font-bold">CASE STATUS: CERTIFIED</div>
-              <div className="text-slate-400">Generated: {currentDate}</div>
-              <div className="text-slate-400">Ref: {caseId}</div>
+            <div className="font-mono text-[11px] text-slate-500 sm:text-right">
+              <div>Generated: {currentDate}</div>
+              <div>Ref: {caseId}</div>
             </div>
           </div>
 
-          {/* Incident Core Metadata Grid */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 p-4 bg-slate-950 rounded-xl border border-slate-800 text-[11px]">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3.5 bg-slate-50 dark:bg-[#090d16] rounded-lg border border-slate-200 dark:border-slate-800">
             <div>
-              <span className="text-slate-500 block uppercase font-medium text-[10px]">Incident Type</span>
-              <span className="font-bold text-slate-100 uppercase text-xs">
-                {alert.incidentType.replace(/_/g, ' ')}
+              <span className="text-[10px] uppercase text-slate-500 block">Incident</span>
+              <span className="font-bold capitalize">{alert.incidentType.replace(/_/g, ' ')}</span>
+            </div>
+            <div>
+              <span className="text-[10px] uppercase text-slate-500 block">Severity</span>
+              <span className="font-bold text-rose-600 dark:text-rose-400 uppercase">
+                {alert.severity} ({Math.round(alert.confidence * 100)}%)
               </span>
             </div>
             <div>
-              <span className="text-slate-500 block uppercase font-medium text-[10px]">Severity Rating</span>
-              <span className="font-bold text-rose-400 uppercase text-xs">
-                {alert.severity} ({Math.round(alert.confidence * 100)}% Confidence)
-              </span>
+              <span className="text-[10px] uppercase text-slate-500 block">Timestamp</span>
+              <span className="font-mono">{alert.timestamp}</span>
             </div>
             <div>
-              <span className="text-slate-500 block uppercase font-medium text-[10px]">Timestamp</span>
-              <span className="font-semibold text-slate-200">{alert.timestamp}</span>
-            </div>
-            <div>
-              <span className="text-slate-500 block uppercase font-medium text-[10px]">Location Premise</span>
-              <span className="font-semibold text-slate-200">{alert.siteName}</span>
+              <span className="text-[10px] uppercase text-slate-500 block">Site</span>
+              <span>{alert.siteName}</span>
             </div>
           </div>
 
-          {/* Photographic Forensic Snapshot with Bounding Boxes */}
           <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs font-semibold text-slate-300">
+            <div className="flex items-center justify-between font-semibold text-slate-700 dark:text-slate-300">
               <span className="flex items-center gap-1.5">
-                <Camera className="w-4 h-4 text-indigo-400" />
-                <span>Forensic Photographic Exhibit (Unaltered CCTV Sub-Stream Frame)</span>
-              </span>
-              <span className="font-mono text-[10px] text-emerald-400">
-                CAM: {alert.cameraName} ({alert.cameraBrand.toUpperCase()})
+                <Camera className="w-4 h-4 text-blue-500" />
+                <span>Captured Frame ({alert.cameraName})</span>
               </span>
             </div>
-
-            <div className="relative aspect-video bg-black rounded-xl overflow-hidden border-2 border-slate-700">
-              <img
-                src={apiUrl(alert.snapshotUrl)}
-                alt={alert.summary}
-                className="w-full h-full object-cover"
-              />
-
-              {/* Bounding box overlays */}
+            <div className="relative aspect-video bg-black rounded-lg overflow-hidden border border-slate-300 dark:border-slate-700">
+              {alert.snapshotUrl ? (
+                <img src={apiUrl(alert.snapshotUrl, true)} alt={alert.summary} className="w-full h-full object-contain" />
+              ) : (
+                <div className="w-full h-full flex items-center justify-center text-slate-500 font-mono">
+                  No snapshot image attached
+                </div>
+              )}
               {alert.boundingBoxes?.map((box, idx) => {
                 const [ymin, xmin, ymax, xmax] = box.box2d;
                 return (
@@ -152,52 +144,27 @@ export const IncidentEvidenceModal: React.FC<IncidentEvidenceModalProps> = ({
                   </div>
                 );
               })}
-
-              <div className="absolute bottom-2 left-2 bg-black/80 backdrop-blur-xs px-2 py-0.5 rounded text-[10px] font-mono text-slate-300">
-                Watermark: ACUVISION-AI · SHA-256 HASH VERIFIED
-              </div>
             </div>
           </div>
 
-          {/* Forensic Finding Details */}
-          <div className="p-4 bg-slate-950 rounded-xl border border-slate-800 space-y-3">
+          <div className="p-4 bg-slate-50 dark:bg-[#090d16] rounded-lg border border-slate-200 dark:border-slate-800 space-y-2.5">
             <div>
-              <h4 className="font-bold text-slate-100 text-xs mb-1">Incident Summary & Observable Facts:</h4>
-              <p className="text-slate-300 leading-relaxed text-xs">{alert.summary}</p>
+              <h4 className="font-bold text-slate-900 dark:text-white">Summary</h4>
+              <p className="text-slate-600 dark:text-slate-300">{alert.summary}</p>
             </div>
-            <div>
-              <h4 className="font-bold text-slate-100 text-xs mb-1">Visual Evidence & Kinetic Analysis:</h4>
-              <p className="text-slate-400 leading-relaxed text-[11px]">{alert.details}</p>
-            </div>
-            <div>
-              <h4 className="font-bold text-indigo-300 text-xs mb-1">Recommended Dispatch Protocol:</h4>
-              <p className="text-indigo-200/90 leading-relaxed text-[11px]">{alert.suggestedAction}</p>
-            </div>
-          </div>
-
-          {/* Official Sign-off & Audit Signatures */}
-          <div className="grid grid-cols-2 gap-8 pt-4 border-t border-slate-800">
-            <div className="space-y-4">
-              <span className="font-semibold text-slate-400 uppercase text-[10px] block">
-                Store Owner / Primary Subscriber
-              </span>
-              <div className="border-b border-slate-700 pb-2">
-                <span className="font-medium text-slate-200">Rajesh Sharma (Owner)</span>
+            {alert.details && (
+              <div>
+                <h4 className="font-bold text-slate-900 dark:text-white">Details</h4>
+                <p className="text-slate-600 dark:text-slate-400">{alert.details}</p>
               </div>
-              <span className="text-[10px] text-slate-500 font-mono">Sharma Electronics & Goods</span>
-            </div>
-
-            <div className="space-y-4">
-              <span className="font-semibold text-slate-400 uppercase text-[10px] block">
-                Certified AI Surveillance System
-              </span>
-              <div className="border-b border-slate-700 pb-2">
-                <span className="font-mono text-indigo-400">AcuVision AI Engine v2.4 (Gemini Vision)</span>
+            )}
+            {alert.suggestedAction && (
+              <div>
+                <h4 className="font-bold text-blue-600 dark:text-blue-400">Recommended Action</h4>
+                <p className="text-slate-700 dark:text-slate-300">{alert.suggestedAction}</p>
               </div>
-              <span className="text-[10px] text-slate-500 font-mono">Digital Signature Validated</span>
-            </div>
+            )}
           </div>
-
         </div>
       </div>
     </div>

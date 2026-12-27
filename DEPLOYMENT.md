@@ -1,59 +1,52 @@
-# AcuVision AI — Live Deployment Guide (Vercel Frontend + Docker Backend)
+# AcuVision AI — Free-Tier Production Deployment Guide
 
-This project is configured for **Option B (Split Deployment)**:
-- **Frontend (React + Vite)** → **Vercel** (`vercel.json`)
-- **Backend (Express API + 24/7 Cloud Anomaly Engine + FFmpeg RTSP Streamer)** → **Docker** (`Dockerfile`)
-
-Only three manual items are needed from you to go live:
-1. A **Docker host/account** (Docker Hub + Railway, Render, Fly.io, Google Cloud Run, or a VPS)
-2. A **Vercel account**
-3. Your **`GEMINI_API_KEY`**
+This project runs on a **₹0 Free Tier** stack:
+- **Frontend (React + Vite)** → **Vercel** (`https://acu-vision-ai.vercel.app`)
+- **Backend (Express + FFmpeg + Gemini + Web Push + Telegram)** → **Render Docker** (`https://acuvision-ai-dn2m.onrender.com`)
+- **Database & Snapshot Storage** → **Supabase Postgres + Storage**
 
 ---
 
-## Step 1: Deploy the Docker Backend (with FFmpeg)
+## Step 1: Initialize Supabase (`AcuVision-AI` project)
+1. Open your **AcuVision-AI** project in Supabase → **SQL Editor → New Query**.
+2. Paste the full contents of [`supabase/migrations/001_production_schema.sql`](supabase/migrations/001_production_schema.sql) and click **Run**.
+   - This creates all 15 tables with strict Row-Level Security (RLS), indexes, the private `snapshots` Storage bucket, and the 7-day cleanup function.
+3. Go to **Project Settings → API** and copy:
+   - **Project URL** (`https://xxxx.supabase.co`)
+   - **anon public** key
+   - **service_role** key *(keep secret — Render backend only!)*
 
-### Build & Push to Docker Hub (or deploy directly from this repo's `Dockerfile`)
-```bash
-docker login
-docker build -t YOUR_DOCKERHUB_USER/acuvision-backend:latest .
-docker push YOUR_DOCKERHUB_USER/acuvision-backend:latest
-```
+---
 
-Or run locally with Docker Compose:
-```bash
-GEMINI_API_KEY=your_key docker compose up --build -d
-```
-
-### Required Environment Variables on your Docker Host
-Set these on Railway / Render / Fly.io / Cloud Run / VPS:
+## Step 2: Configure Render Backend Environment Variables
+In Render → your `acuvision-ai-dn2m` service → **Environment**:
 - `GEMINI_API_KEY` = your Google Gemini API key
-- `AUTH_SECRET` = any random 32+ character string (keeps login sessions valid across restarts)
-- `VAULT_SECRET_KEY` = any random 32+ character string (encrypts NVR credentials)
-- `CORS_ORIGINS` = `https://your-vercel-app.vercel.app` (can be added right after Step 2; `*.vercel.app` origins are also allowed automatically)
+- `GEMINI_MODEL` = `gemini-3.5-flash-lite`
+- `SUPABASE_URL` = your Supabase Project URL
+- `SUPABASE_SERVICE_ROLE_KEY` = your Supabase `service_role` key
+- `AUTH_SECRET` = 64-char random hex secret
+- `VAULT_SECRET_KEY` = 64-char random hex secret
+- `CORS_ORIGINS` = `https://acu-vision-ai.vercel.app`
+- `APP_URL` = `https://acu-vision-ai.vercel.app`
 
-> **Persistent Data:** Mount a persistent volume to `/app/data` so `acuvision-store.json`, `control-plane.json`, and `snapshots/` survive container restarts.
-
-Verify the live backend after deploy by opening:
-`https://YOUR_BACKEND_URL/api/health`
-You should see `"status": "healthy"`, `"ffmpegAvailable": true`, and `"geminiConfigured": true`.
-
----
-
-## Step 2: Deploy the Frontend on Vercel
-
-1. Log in to Vercel CLI or connect this GitHub repo in the Vercel Dashboard:
-   ```bash
-   npx vercel login
-   ```
-2. Add the environment variable in Vercel (**Project Settings → Environment Variables**, or via CLI):
-   - `VITE_API_BASE_URL` = `https://YOUR_BACKEND_URL` *(no trailing slash)*
-3. Deploy to production:
-   ```bash
-   npx vercel --prod
-   ```
+Verify `/api/health` shows `"status": "healthy"`, `"storageMode": "supabase"`, `"ffmpegAvailable": true`, and `"geminiConfigured": true`.
 
 ---
 
-## Step 3: Optional — On-Site Local Camera Bridge (`edge_agent.py`)
-If your CCTV DVR/NVR is behind a shop Wi-Fi router without port forwarding (`192.168.x.x`), run `edge_agent.py` on an on-site Windows/Linux PC and point its server URL to `https://YOUR_BACKEND_URL`.
+## Step 3: Configure Vercel Frontend Environment Variables
+In Vercel → **Settings → Environment Variables**:
+- `VITE_API_BASE_URL` = `https://acuvision-ai-dn2m.onrender.com`
+- `VITE_SUPABASE_URL` = your Supabase Project URL
+- `VITE_SUPABASE_ANON_KEY` = your Supabase `anon` key
+
+Redeploy Vercel so Vite embeds the variables into the bundle.
+
+---
+
+## Step 4: Optional — On-Site Edge Agent (`edge_agent.py`)
+Download the Edge Agent ZIP directly from **Cameras & Alerts** in the app (or run `edge_agent.py` from the repo):
+```bash
+pip install -r requirements.txt
+cp agent_config.example.json agent_config.json
+python edge_agent.py --server https://acuvision-ai-dn2m.onrender.com
+```

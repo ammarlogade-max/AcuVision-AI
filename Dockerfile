@@ -7,15 +7,16 @@ RUN apt-get update \
 
 WORKDIR /app
 
-# Install production runtime dependencies (includes tsx)
+# Install deps, pre-bundle server.ts into dist-server/server.mjs, then prune devDependencies
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev
+RUN npm ci
 
-# Copy backend server and shared modules
 COPY tsconfig.json server.ts ./
 COPY src ./src
 
-# Persistent storage directory (mount as volume in production)
+RUN npm run build:server && npm prune --omit=dev
+
+# Persistent storage directory (mount as volume when disk is available)
 RUN mkdir -p /app/data/snapshots
 
 ENV NODE_ENV=production
@@ -30,4 +31,4 @@ VOLUME ["/app/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
-CMD ["npm", "start"]
+CMD ["npm", "run", "start:prod"]

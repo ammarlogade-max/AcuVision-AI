@@ -143,6 +143,13 @@ export interface AuditLog {
   details: string;
 }
 
+export interface EmergencyContact {
+  id: string;
+  name: string;
+  role: string;
+  phone: string;
+}
+
 export interface NotificationSetting {
   webPushEnabled: boolean;
   soundAlertsEnabled: boolean;
@@ -152,6 +159,10 @@ export interface NotificationSetting {
   quietHoursStart: string;
   quietHoursEnd: string;
   recipientEmail: string;
+  telegramEnabled?: boolean;
+  telegramBotToken?: string;
+  telegramChatId?: string;
+  emergencyContacts?: EmergencyContact[];
 }
 
 // ==========================================

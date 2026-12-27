@@ -1,16 +1,12 @@
 import { apiFetch } from './api.ts';
 
-// AcuVision AI - Real Web Push API Client
 export async function registerServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
-    console.warn('Web Push is not supported in this browser environment.');
     return null;
   }
-
   try {
     const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
     await navigator.serviceWorker.ready;
-    console.log('[WebPush] Service Worker registered with scope:', reg.scope);
     return reg;
   } catch (err) {
     console.error('[WebPush] Service Worker registration failed:', err);
@@ -20,6 +16,10 @@ export async function registerServiceWorker(): Promise<ServiceWorkerRegistration
 
 export async function subscribeToWebPush(siteId: string = 'site-01'): Promise<{ success: boolean; error?: string }> {
   try {
+    if (!('Notification' in window)) {
+      return { success: false, error: 'Browser notifications are not supported here' };
+    }
+
     const permission = await Notification.requestPermission();
     if (permission !== 'granted') {
       return { success: false, error: 'Notification permission denied by user' };
@@ -27,47 +27,48 @@ export async function subscribeToWebPush(siteId: string = 'site-01'): Promise<{ 
 
     const reg = await registerServiceWorker();
     if (!reg) {
-      return { success: false, error: 'Service Worker not ready' };
+      return { success: false, error: 'Service Worker / PushManager not supported in this browser' };
     }
 
-    // Check if already subscribed
+    const keyRes = await apiFetch('/api/push/vapid-public-key');
+    if (!keyRes.ok) {
+      return { success: false, error: 'Could not retrieve push server key' };
+    }
+    const { publicKey } = await keyRes.json();
+    if (!publicKey) {
+      return { success: false, error: 'Missing VAPID public key on server' };
+    }
+
     let subscription = await reg.pushManager.getSubscription();
     if (!subscription) {
-      // Demo VAPID Public Key (Safe prototype key)
-      const applicationServerKey = 'BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U';
-      
-      try {
-        subscription = await reg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: urlB64ToUint8Array(applicationServerKey) as unknown as BufferSource,
-        });
-      } catch (subErr) {
-        console.warn('PushManager subscription failed, using standard Notification fallback:', subErr);
-      }
+      subscription = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlB64ToUint8Array(publicKey) as unknown as BufferSource,
+      });
     }
 
-    // Save subscription to backend
-    if (subscription) {
-      await apiFetch('/api/push/subscribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          siteId,
-          subscription: subscription.toJSON(),
-        }),
-      });
+    const subRes = await apiFetch('/api/push/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        siteId,
+        subscription: subscription.toJSON(),
+      }),
+    });
+
+    if (!subRes.ok) {
+      return { success: false, error: 'Failed to persist push subscription on server' };
     }
 
     return { success: true };
   } catch (err: any) {
-    console.error('Web Push setup error:', err);
-    return { success: false, error: err.message || 'Subscription failed' };
+    return { success: false, error: err?.message || 'Push subscription failed' };
   }
 }
 
 function urlB64ToUint8Array(base64String: string): Uint8Array {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
-  const base64 = (base64String + padding).replace(/\-/g, '+').replace(/_/g, '/');
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
   const rawData = window.atob(base64);
   const outputArray = new Uint8Array(rawData.length);
   for (let i = 0; i < rawData.length; ++i) {

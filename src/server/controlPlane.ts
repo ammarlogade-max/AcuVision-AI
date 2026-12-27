@@ -9,34 +9,42 @@ import {
 import { db, DATA_DIR } from './db.ts';
 
 // Secret Vault encryption key (must be set via VAULT_SECRET_KEY in production)
-const VAULT_SECRET = process.env.VAULT_SECRET_KEY || 'acuvision-dev-vault-key-change-in-prod';
+const VAULT_SECRET = process.env.VAULT_SECRET_KEY || process.env.AUTH_SECRET || crypto.randomBytes(32).toString('hex');
 if (process.env.NODE_ENV === 'production' && !process.env.VAULT_SECRET_KEY) {
   console.warn('[ControlPlane] WARNING: VAULT_SECRET_KEY is not set; using ephemeral fallback.');
 }
-const ALGORITHM = 'aes-256-cbc';
+const ALGORITHM = 'aes-256-gcm';
+const VAULT_SALT = 'acuvision-vault-kdf-v2';
 const CONTROL_PLANE_FILE = path.join(DATA_DIR, 'control-plane.json');
 
 export class SecretVault {
+  private static deriveKey(): Buffer {
+    return crypto.scryptSync(VAULT_SECRET, VAULT_SALT, 32);
+  }
+
   public static encrypt(text: string): string {
-    const iv = crypto.randomBytes(16);
-    const key = crypto.createHash('sha256').update(VAULT_SECRET).digest();
+    const iv = crypto.randomBytes(12);
+    const key = this.deriveKey();
     const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
     let encrypted = cipher.update(text, 'utf8', 'hex');
     encrypted += cipher.final('hex');
-    return `${iv.toString('hex')}:${encrypted}`;
+    const authTag = cipher.getAuthTag().toString('hex');
+    return `${iv.toString('hex')}:${authTag}:${encrypted}`;
   }
 
   public static decrypt(cipherText: string): string {
     try {
       const parts = cipherText.split(':');
-      if (parts.length !== 2) return '••••••';
+      if (parts.length !== 3) return '••••••';
       const iv = Buffer.from(parts[0], 'hex');
-      const key = crypto.createHash('sha256').update(VAULT_SECRET).digest();
+      const authTag = Buffer.from(parts[1], 'hex');
+      const key = this.deriveKey();
       const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
-      let decrypted = decipher.update(parts[1], 'hex', 'utf8');
+      decipher.setAuthTag(authTag);
+      let decrypted = decipher.update(parts[2], 'hex', 'utf8');
       decrypted += decipher.final('utf8');
       return decrypted;
-    } catch (e) {
+    } catch {
       return '••••••';
     }
   }
