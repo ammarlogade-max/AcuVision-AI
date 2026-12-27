@@ -101,8 +101,8 @@ Return ONLY a valid JSON object matching the requested schema. If no genuine sec
 
     const configuredModel = process.env.GEMINI_MODEL?.trim();
     const modelsToTry = configuredModel
-      ? [configuredModel, 'gemini-2.5-flash-lite', 'gemini-2.5-flash'].filter((v, i, a) => a.indexOf(v) === i)
-      : ['gemini-2.5-flash-lite', 'gemini-2.5-flash'];
+      ? [configuredModel, 'gemini-3.5-flash-lite', 'gemini-flash-latest'].filter((v, i, a) => a.indexOf(v) === i)
+      : ['gemini-3.5-flash-lite', 'gemini-flash-latest'];
     let lastError: any = null;
     let response: any = null;
     let usedModel = '';

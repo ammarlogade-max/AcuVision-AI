@@ -892,7 +892,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
                       ? 'bg-rose-600 hover:bg-rose-500 text-white shadow-sm'
                       : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'
                   }`}
-                  title="Continuously analyze video every 4.8 seconds while playing"
+                  title="Continuously analyze video every 6.5 seconds while playing"
                 >
                   <span className={`w-2 h-2 rounded-full ${isVideoAutoPatrol ? 'bg-white animate-ping' : 'bg-slate-400'}`} />
                   <span>{isVideoAutoPatrol ? 'Stop Auto-Scan' : 'Auto-Patrol Video'}</span>
@@ -908,7 +908,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
                     ? 'bg-rose-600 hover:bg-rose-500 text-white shadow-sm'
                     : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'
                 }`}
-                title="Continuously scan frame every 4.8s without clicking"
+                title="Continuously scan frame every 6.5s without clicking"
               >
                 <span className={`w-2 h-2 rounded-full ${isAutoScanning ? 'bg-white animate-ping' : 'bg-slate-400'}`} />
                 <span>{isAutoScanning ? 'Stop Auto-Scan' : 'Continuous Threat Patrol (Live)'}</span>
@@ -1133,7 +1133,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
                     ? 'bg-rose-600 hover:bg-rose-500 text-white ring-2 ring-rose-500/50'
                     : 'bg-indigo-600 hover:bg-indigo-500 text-white'
                 }`}
-                title="Continuously scan video frames every 4.8s with Gemini AI while playing"
+                title="Continuously scan video frames every 6.5s with Gemini AI while playing"
               >
                 <span className={`w-2.5 h-2.5 rounded-full ${isVideoAutoPatrol ? 'bg-white animate-ping' : 'bg-indigo-200'}`} />
                 <ShieldAlert className="w-4 h-4" />
@@ -1185,7 +1185,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
                 <span>{formatSeconds(videoDuration)}</span>
                 {isVideoAutoPatrol && (
                   <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-rose-950 text-rose-300 border border-rose-800 animate-pulse">
-                    ● AUTO-PATROL ACTIVE · AI SCANNING EVERY 4.8s
+                    ● AUTO-PATROL ACTIVE · AI SCANNING EVERY 6.5s
                   </span>
                 )}
               </div>
