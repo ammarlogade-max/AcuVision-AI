@@ -81,6 +81,8 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
   const isAnalyzingRef = useRef(false);
   const prevMotionSampleRef = useRef<Uint8ClampedArray | null>(null);
   const lastMotionTriggerAtRef = useRef<number>(0);
+  const pendingAutoOnePassRef = useRef<boolean>(false);
+  const hasScannedCurrentVideoRef = useRef<boolean>(false);
   const triggerAiDetectionRef = useRef<() => Promise<void>>(async () => {});
 
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -162,7 +164,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
     }
   }, [isAutoScanning, isWebcamActive]);
 
-  // Video playback continuous motion-aware auto-patrol (checks motion every 500ms, scans on motion with 4s cooldown)
+  // Video playback continuous motion-aware auto-patrol (triggers 1-pass full scan once, then monitors motion every 500ms with 2.6s cooldown)
   useEffect(() => {
     if (isVideoAutoPatrol && feedMode === 'video_upload') {
       const v = uploadedVideoRef.current;
@@ -172,6 +174,10 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
           v.play().catch(() => {});
         });
         setIsVideoPlaying(true);
+      }
+
+      if (!hasScannedCurrentVideoRef.current && uploadedVideoUrl && !isFullScanning) {
+        void runFullVideoOnePassScan({ keepPlayingAfter: true });
       }
 
       prevMotionSampleRef.current = null;
@@ -186,13 +192,28 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
         const video = uploadedVideoRef.current;
         if (!video || video.readyState < 2 || video.videoWidth === 0 || isAnalyzingRef.current) return;
         const now = Date.now();
-        if (now - lastMotionTriggerAtRef.current < 4000) return;
+        if (now - lastMotionTriggerAtRef.current < 2600) return;
 
-        let motionScore = 100;
+        let motionScore = 0;
+        let meanLuma = 255;
         if (motionCtx) {
           motionCtx.drawImage(video, 0, 0, 128, 72);
           const frameData = motionCtx.getImageData(0, 0, 128, 72).data;
-          if (prevMotionSampleRef.current) {
+          let lumaSum = 0;
+          let lumaCount = 0;
+          for (let i = 0; i < frameData.length; i += 32) {
+            lumaSum += (frameData[i] + frameData[i + 1] + frameData[i + 2]) / 3;
+            lumaCount++;
+          }
+          meanLuma = lumaCount > 0 ? lumaSum / lumaCount : 0;
+
+          if (meanLuma < 4) {
+            return;
+          }
+
+          if (!prevMotionSampleRef.current) {
+            motionScore = 100;
+          } else {
             let diff = 0;
             let count = 0;
             for (let i = 0; i < frameData.length; i += 16) {
@@ -204,8 +225,8 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
           prevMotionSampleRef.current = new Uint8ClampedArray(frameData);
         }
 
-        // Trigger immediately on motion spike OR heartbeat fallback every 6s
-        if (motionScore > 4.5 || now - lastMotionTriggerAtRef.current >= 6000) {
+        // Trigger immediately on motion spike OR heartbeat fallback every 4.5s
+        if (motionScore > 3.5 || now - lastMotionTriggerAtRef.current >= 4500) {
           lastMotionTriggerAtRef.current = now;
           void triggerAiDetectionRef.current();
         }
@@ -273,6 +294,8 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
 
     try {
       const url = URL.createObjectURL(file);
+      pendingAutoOnePassRef.current = true;
+      hasScannedCurrentVideoRef.current = false;
       setUploadedVideoUrl(url);
       setUploadedVideoName(file.name);
       setFeedMode('video_upload');
@@ -352,9 +375,19 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
         const canvas = document.createElement('canvas');
         canvas.width = Math.round(v.videoWidth * scale);
         canvas.height = Math.round(v.videoHeight * scale);
-        const ctx = canvas.getContext('2d');
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
         if (ctx) {
           ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+          const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+          let sum = 0;
+          let cnt = 0;
+          for (let i = 0; i < pixels.length; i += 256) {
+            sum += (pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3;
+            cnt++;
+          }
+          if (cnt > 0 && sum / cnt < 4) {
+            return;
+          }
           base64Image = canvas.toDataURL('image/jpeg', 0.8);
         }
       } else if (feedMode === 'video_upload' && uploadedVideoRef.current) {
@@ -376,9 +409,19 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
         const canvas = document.createElement('canvas');
         canvas.width = Math.round(v.videoWidth * scale);
         canvas.height = Math.round(v.videoHeight * scale);
-        const ctx = canvas.getContext('2d');
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
         if (ctx) {
           ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+          const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+          let sum = 0;
+          let cnt = 0;
+          for (let i = 0; i < pixels.length; i += 256) {
+            sum += (pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3;
+            cnt++;
+          }
+          if (cnt > 0 && sum / cnt < 4) {
+            return;
+          }
           base64Image = canvas.toDataURL('image/jpeg', 0.8);
         }
       } else if (feedMode === 'ip_stream') {
@@ -527,19 +570,22 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
 
   /**
    * 1-Pass Full Video Scan:
-   * Steps across the entire uploaded video on an offscreen video element, picks motion-active
-   * keyframes, packs up to 4 frames into a chronological 2x2 storyboard JPEG, and detects in ONE pass.
+   * Samples up to 9 evenly spaced keyframes across the entire uploaded video on an offscreen
+   * element, packs them into a single chronological storyboard JPEG, and detects in ONE pass.
    */
-  const runFullVideoOnePassScan = async () => {
+  const runFullVideoOnePassScan = async (options?: { keepPlayingAfter?: boolean }) => {
     if (!uploadedVideoUrl || isFullScanning || isAnalyzingRef.current) return;
-    setIsVideoAutoPatrol(false);
+    pendingAutoOnePassRef.current = false;
+    const keepPlaying = Boolean(options?.keepPlayingAfter);
+    if (!keepPlaying) {
+      setIsVideoAutoPatrol(false);
+    }
     setIsFullScanning(true);
     isAnalyzingRef.current = true;
     setIsAnalyzing(true);
-    setFullScanProgress('Sampling video keyframes...');
+    setFullScanProgress('Sampling full video timeline (1-Pass AI Scan)...');
 
     const offVideo = document.createElement('video');
-    offVideo.src = uploadedVideoUrl;
     offVideo.muted = true;
     offVideo.playsInline = true;
     offVideo.preload = 'auto';
@@ -548,6 +594,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
       await new Promise<void>((resolve, reject) => {
         offVideo.onloadeddata = () => resolve();
         offVideo.onerror = () => reject(new Error('Could not decode uploaded video.'));
+        offVideo.src = uploadedVideoUrl;
       });
 
       const dur = offVideo.duration || 0;
@@ -555,22 +602,25 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
         throw new Error('Video has invalid duration or unsupported codec.');
       }
 
-      // Sample up to 8 timestamps evenly across the clip
-      const sampleCount = Math.min(8, Math.max(4, Math.ceil(dur / 2)));
+      // Sample up to 9 frames evenly across the whole clip (covers ~1 frame/sec on 10s videos)
+      const sampleCount = Math.min(9, Math.max(4, Math.ceil(dur / 1.2)));
       const timestamps: number[] = [];
       for (let i = 0; i < sampleCount; i++) {
-        const t = Math.min(dur - 0.15, (dur * (i + 0.5)) / sampleCount);
+        const ratio = sampleCount === 1 ? 0.5 : 0.06 + (0.90 * i) / (sampleCount - 1);
+        const t = Math.min(dur - 0.1, dur * ratio);
         timestamps.push(Math.max(0, Number(t.toFixed(2))));
       }
 
-      const panelW = 480;
-      const panelH = 270;
-      const frames: Array<{ timeSec: number; label: string; canvas: HTMLCanvasElement; motionScore: number }> = [];
+      const panelW = 384;
+      const panelH = 216;
+      const frames: Array<{ timeSec: number; label: string; canvas: HTMLCanvasElement; motionScore: number; meanLuma: number }> = [];
       let prevSample: Uint8ClampedArray | null = null;
 
       for (const ts of timestamps) {
         await new Promise<void>((resolve) => {
+          const timeout = setTimeout(resolve, 1500);
           const onSeeked = () => {
+            clearTimeout(timeout);
             offVideo.removeEventListener('seeked', onSeeked);
             resolve();
           };
@@ -585,6 +635,14 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
         if (cctx) {
           cctx.drawImage(offVideo, 0, 0, panelW, panelH);
           const pixels = cctx.getImageData(0, 0, panelW, panelH).data;
+          let lumaSum = 0;
+          let lumaCnt = 0;
+          for (let i = 0; i < pixels.length; i += 64) {
+            lumaSum += (pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3;
+            lumaCnt++;
+          }
+          const meanLuma = lumaCnt > 0 ? lumaSum / lumaCnt : 0;
+
           let motionScore = 0;
           if (prevSample) {
             let diff = 0;
@@ -596,24 +654,24 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
             motionScore = cnt > 0 ? diff / cnt : 0;
           }
           prevSample = new Uint8ClampedArray(pixels);
-          frames.push({ timeSec: ts, label: formatSeconds(ts), canvas: c, motionScore });
+          frames.push({ timeSec: ts, label: formatSeconds(ts), canvas: c, motionScore, meanLuma });
         }
       }
 
-      // Select top motion-active frames (at least 4, batched 4 per 2x2 storyboard)
-      const selected =
-        frames.length <= 4
-          ? frames
-          : [...frames]
-              .sort((a, b) => b.motionScore - a.motionScore)
-              .slice(0, 4)
-              .sort((a, b) => a.timeSec - b.timeSec);
+      // Drop pitch-black transition frames if valid lit frames exist
+      const nonBlackFrames = frames.filter((f) => f.meanLuma >= 4);
+      const selected = nonBlackFrames.length > 0 ? nonBlackFrames : frames;
+      if (selected.length === 0) {
+        throw new Error('Could not extract video keyframes.');
+      }
 
-      setFullScanProgress(`Analyzing ${selected.length} keyframes in 1 AI pass...`);
+      setFullScanProgress(`Inspecting all ${selected.length} keyframes in 1 pass...`);
 
+      const cols = Math.min(3, selected.length);
+      const rows = Math.ceil(selected.length / cols);
       const gridCanvas = document.createElement('canvas');
-      gridCanvas.width = panelW * 2;
-      gridCanvas.height = panelH * 2;
+      gridCanvas.width = panelW * cols;
+      gridCanvas.height = panelH * rows;
       const gctx = gridCanvas.getContext('2d');
       if (!gctx) throw new Error('Canvas unavailable');
 
@@ -621,19 +679,19 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
       gctx.fillRect(0, 0, gridCanvas.width, gridCanvas.height);
 
       selected.forEach((f, idx) => {
-        const col = idx % 2;
-        const row = Math.floor(idx / 2);
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
         const x = col * panelW;
         const y = row * panelH;
         gctx.drawImage(f.canvas, x, y, panelW, panelH);
-        gctx.fillStyle = 'rgba(0,0,0,0.75)';
-        gctx.fillRect(x + 8, y + 8, 68, 22);
+        gctx.fillStyle = 'rgba(0,0,0,0.78)';
+        gctx.fillRect(x + 6, y + 6, 56, 20);
         gctx.fillStyle = '#ffffff';
-        gctx.font = 'bold 13px monospace';
-        gctx.fillText(f.label, x + 16, y + 23);
+        gctx.font = 'bold 12px monospace';
+        gctx.fillText(f.label, x + 12, y + 20);
       });
 
-      const storyboardBase64 = gridCanvas.toDataURL('image/jpeg', 0.82);
+      const storyboardBase64 = gridCanvas.toDataURL('image/jpeg', 0.84);
       const frameLabels = selected.map((f) => f.label);
 
       const res = await apiFetch('/api/detect-incident', {
@@ -651,12 +709,23 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
       }
 
       const data = await res.json();
-      // Omit 2x2 storyboard grid box coordinates when rendering over single jumped frame
+      hasScannedCurrentVideoRef.current = true;
+      // Omit storyboard grid box coordinates when rendering over single jumped frame
       setLastDetection({ ...data, boundingBoxes: undefined });
 
       if (data.incidentDetected && data.incidentType !== 'none') {
-        const peakFrame = [...selected].sort((a, b) => b.motionScore - a.motionScore)[0] || selected[0];
-        const peakBase64 = peakFrame.canvas.toDataURL('image/jpeg', 0.85);
+        const cleanedTs = typeof data.detectedTimestamp === 'string'
+          ? data.detectedTimestamp.replace(/[\[\]\s]/g, '')
+          : '';
+        const matchedFrame = cleanedTs
+          ? selected.find((f) => f.label === cleanedTs || cleanedTs.includes(f.label))
+          : undefined;
+        const peakFrame =
+          matchedFrame ||
+          [...selected].sort((a, b) => b.motionScore - a.motionScore)[0] ||
+          selected[selected.length - 1];
+
+        const peakBase64 = peakFrame.canvas.toDataURL('image/jpeg', 0.88);
         const incidentTimeStr = `Video @ ${peakFrame.label}`;
 
         const newAlert: Alert = {
@@ -690,7 +759,9 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
           snapshotUrl: peakBase64,
         };
         setVideoTimelineEvents((prev) => [bookmark, ...prev]);
-        jumpToVideoTime(peakFrame.timeSec);
+        if (!keepPlaying) {
+          jumpToVideoTime(peakFrame.timeSec);
+        }
       }
     } catch (err: any) {
       setLastDetection({
@@ -985,6 +1056,12 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
                     setVideoUploadError(null);
                   }
                 }}
+                onLoadedData={() => {
+                  if (pendingAutoOnePassRef.current) {
+                    pendingAutoOnePassRef.current = false;
+                    void runFullVideoOnePassScan();
+                  }
+                }}
                 onEnded={() => {
                   if (isVideoAutoPatrol || isLoopingVideo) {
                     if (uploadedVideoRef.current) {
@@ -1220,7 +1297,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
       {/* MOBILE-ONLY DEDICATED TOUCH CONTROLS */}
       <div className="md:hidden p-3 bg-slate-950 border-t border-slate-800 space-y-2.5">
         <button
-          onClick={feedMode === 'video_upload' ? runFullVideoOnePassScan : triggerAiDetection}
+          onClick={() => (feedMode === 'video_upload' ? void runFullVideoOnePassScan() : void triggerAiDetection())}
           disabled={isAnalyzing || isFullScanning}
           className="w-full h-12 flex items-center justify-center gap-2 rounded-xl font-bold text-white bg-indigo-600 hover:bg-indigo-500 active:scale-[0.98] transition-all shadow-md shadow-indigo-600/30 disabled:opacity-50 text-sm"
         >
@@ -1375,7 +1452,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
 
               <button
                 type="button"
-                onClick={runFullVideoOnePassScan}
+                onClick={() => void runFullVideoOnePassScan()}
                 disabled={isAnalyzing || isFullScanning}
                 className="flex items-center gap-1.5 px-3.5 py-2 font-bold text-xs text-white bg-emerald-600 hover:bg-emerald-500 rounded-xl shadow-xs transition-colors disabled:opacity-50"
                 title="Analyze the whole uploaded video in a single AI pass using motion-peak keyframes"
@@ -1444,7 +1521,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
                 <span>{formatSeconds(videoDuration)}</span>
                 {isVideoAutoPatrol && (
                   <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-rose-950 text-rose-300 border border-rose-800 animate-pulse">
-                    ● AUTO-PATROL ACTIVE · AI SCANNING EVERY 6.5s
+                    ● AUTO-PATROL ACTIVE · MOTION + 1-PASS AI
                   </span>
                 )}
               </div>

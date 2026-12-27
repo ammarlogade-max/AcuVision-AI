@@ -17,6 +17,7 @@ export interface DetectionResult {
   rateLimited?: boolean;
   analysisError?: boolean;
   modelUsed?: string;
+  detectedTimestamp?: string;
 }
 
 let lastCallTimestamp = 0;
@@ -86,7 +87,7 @@ export async function analyzeSecurityFrame(
 
     const storyboardNote =
       Array.isArray(frameTimestamps) && frameTimestamps.length > 1
-        ? `\n\nIMPORTANT TEMPORAL CONTEXT: This image is a chronological 2x2 storyboard grid from one surveillance clip with timestamps [${frameTimestamps.join(', ')}]. Inspect ALL panels together as a sequence of motion/action. If ANY panel or progression across panels shows a security threat (e.g. reaching into a cash drawer, pocketing items, fighting, weapon, fall, face concealment, fire, or trespass), set "incidentDetected": true and report it.`
+        ? `\n\nIMPORTANT TEMPORAL CONTEXT: This image is a chronological storyboard grid (${frameTimestamps.length} panels, left-to-right, top-to-bottom) from one surveillance clip with timestamps [${frameTimestamps.join(', ')}] printed at the top-left of each panel. Inspect EVERY single panel carefully. If ANY panel shows a security threat or safety hazard (fire/flames/smoke haze, sparks, stealing, reaching into cash drawer, fighting, weapon, fall, face concealment, or trespass), set "incidentDetected": true and set "detectedTimestamp" to the exact [MM:SS] timestamp label of the panel where the incident is most clearly visible.`
         : '';
 
     const prompt = `You are AcuVision AI, an edge CCTV security incident analyzer.
@@ -161,6 +162,7 @@ Return ONLY a valid JSON object matching the requested schema. If no genuine sec
                 summary: { type: Type.STRING },
                 details: { type: Type.STRING },
                 suggestedAction: { type: Type.STRING },
+                detectedTimestamp: { type: Type.STRING },
                 boundingBoxes: {
                   type: Type.ARRAY,
                   items: {
