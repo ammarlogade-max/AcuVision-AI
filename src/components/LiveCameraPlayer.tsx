@@ -76,6 +76,8 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
   const [isAutoScanning, setIsAutoScanning] = useState(false);
   const autoScanTimerRef = useRef<NodeJS.Timeout | null>(null);
   const videoScanTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const isAnalyzingRef = useRef(false);
+  const triggerAiDetectionRef = useRef<() => Promise<void>>(async () => {});
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const uploadedVideoRef = useRef<HTMLVideoElement>(null);
@@ -123,13 +125,13 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
     }
   }, [feedMode]);
 
-  // Webcam continuous scanning (throttled to 4.8s to strictly respect 15 RPM free tier quota)
+  // Webcam continuous scanning (throttled to 6.5s to respect free-tier RPM quota)
   useEffect(() => {
     if (isAutoScanning && isWebcamActive) {
-      triggerAiDetection();
+      triggerAiDetectionRef.current();
       const interval = setInterval(() => {
-        triggerAiDetection();
-      }, 4800);
+        triggerAiDetectionRef.current();
+      }, 6500);
       autoScanTimerRef.current = interval;
       return () => clearInterval(interval);
     } else {
@@ -139,19 +141,28 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
     }
   }, [isAutoScanning, isWebcamActive]);
 
-  // Video playback continuous auto-patrol (throttled to 4.8s)
+  // Video playback continuous auto-patrol (throttled to 6.5s, uses ref to avoid stale closures)
   useEffect(() => {
     if (isVideoAutoPatrol && feedMode === 'video_upload') {
-      if (uploadedVideoRef.current && uploadedVideoRef.current.paused) {
-        uploadedVideoRef.current.play().catch(() => {});
+      const v = uploadedVideoRef.current;
+      if (v && v.paused) {
+        v.play().catch(() => {
+          v.muted = true;
+          v.play().catch(() => {});
+        });
         setIsVideoPlaying(true);
       }
-      triggerAiDetection();
+      const startDelay = setTimeout(() => {
+        triggerAiDetectionRef.current();
+      }, 300);
       const interval = setInterval(() => {
-        triggerAiDetection();
-      }, 4800);
+        triggerAiDetectionRef.current();
+      }, 6500);
       videoScanTimerRef.current = interval;
-      return () => clearInterval(interval);
+      return () => {
+        clearTimeout(startDelay);
+        clearInterval(interval);
+      };
     } else {
       if (videoScanTimerRef.current) {
         clearInterval(videoScanTimerRef.current);
@@ -264,40 +275,59 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
 
   // Capture current frame and send to Gemini Vision API /api/detect-incident
   const triggerAiDetection = async () => {
-    if (isAnalyzing) return;
+    if (isAnalyzingRef.current) return;
+    isAnalyzingRef.current = true;
     setIsAnalyzing(true);
     let base64Image = '';
     let captureTimestampSec = 0;
 
     try {
       if (feedMode === 'webcam' && videoRef.current) {
+        const v = videoRef.current;
+        if (v.readyState < 2 || v.videoWidth === 0) {
+          setLastDetection({
+            incidentDetected: false,
+            incidentType: 'none',
+            confidence: 0,
+            severity: 'low',
+            analysisError: true,
+            summary: 'Webcam stream is still initializing.',
+            details: 'Wait a moment for the live video frame to appear, then run AI analysis again.',
+          });
+          return;
+        }
+        const scale = Math.min(1, 960 / v.videoWidth);
         const canvas = document.createElement('canvas');
-        canvas.width = videoRef.current.videoWidth || 640;
-        canvas.height = videoRef.current.videoHeight || 360;
+        canvas.width = Math.round(v.videoWidth * scale);
+        canvas.height = Math.round(v.videoHeight * scale);
         const ctx = canvas.getContext('2d');
         if (ctx) {
-          ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
-          base64Image = canvas.toDataURL('image/jpeg', 0.85);
+          ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+          base64Image = canvas.toDataURL('image/jpeg', 0.8);
         }
       } else if (feedMode === 'video_upload' && uploadedVideoRef.current) {
         const v = uploadedVideoRef.current;
         captureTimestampSec = v.currentTime;
+        if (v.readyState < 2 || v.videoWidth === 0) {
+          setLastDetection({
+            incidentDetected: false,
+            incidentType: 'none',
+            confidence: 0,
+            severity: 'low',
+            analysisError: true,
+            summary: 'Video frame could not be decoded yet.',
+            details: 'If your video is H.265/HEVC or still loading, wait a second or convert it to standard H.264 MP4.',
+          });
+          return;
+        }
+        const scale = Math.min(1, 960 / v.videoWidth);
         const canvas = document.createElement('canvas');
-        canvas.width = v.videoWidth || 640;
-        canvas.height = v.videoHeight || 360;
+        canvas.width = Math.round(v.videoWidth * scale);
+        canvas.height = Math.round(v.videoHeight * scale);
         const ctx = canvas.getContext('2d');
         if (ctx) {
-          try {
-            ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
-            base64Image = canvas.toDataURL('image/jpeg', 0.85);
-          } catch {
-            ctx.fillStyle = '#0f172a';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            ctx.fillStyle = '#38bdf8';
-            ctx.font = '16px monospace';
-            ctx.fillText(`Scanning Video Timestamp: ${formatSeconds(v.currentTime)}`, 40, 180);
-            base64Image = canvas.toDataURL('image/jpeg', 0.85);
-          }
+          ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+          base64Image = canvas.toDataURL('image/jpeg', 0.8);
         }
       } else if (feedMode === 'ip_stream') {
         if (activeCamera) {
@@ -339,7 +369,6 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
       }
 
       if (!base64Image) {
-        setIsAnalyzing(false);
         return;
       }
 
@@ -369,12 +398,18 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
         data = {
           incidentDetected: false,
           incidentType: 'none',
-          confidence: 0.9,
+          confidence: 0,
           severity: 'low',
-          summary: 'Live frame evaluated. No security anomalies observed.',
-          details: 'Continuous real-time threat monitoring active on live stream.',
-          suggestedAction: 'Maintain regular surveillance monitoring.',
+          analysisError: true,
+          summary: 'Backend AI detection endpoint did not return a response.',
+          details: 'Check that your Render backend is awake and VITE_API_BASE_URL is configured.',
+          suggestedAction: 'Retry once the backend finishes waking up.',
         };
+      }
+
+      if (data.rateLimited) {
+        setIsVideoAutoPatrol(false);
+        setIsAutoScanning(false);
       }
 
       setLastDetection(data);
@@ -423,9 +458,12 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
     } catch (err) {
       console.warn('AI analysis handled safely:', err);
     } finally {
+      isAnalyzingRef.current = false;
       setIsAnalyzing(false);
     }
   };
+
+  triggerAiDetectionRef.current = triggerAiDetection;
 
   const toggleVideoPlay = () => {
     if (uploadedVideoRef.current) {
@@ -1183,11 +1221,17 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
                     ? lastDetection.severity === 'critical'
                       ? 'bg-rose-950 text-rose-300 border border-rose-800'
                       : 'bg-amber-950 text-amber-300 border border-amber-800'
+                    : lastDetection.rateLimited || lastDetection.analysisError
+                    ? 'bg-amber-950 text-amber-300 border border-amber-700'
                     : 'bg-emerald-950 text-emerald-300 border border-emerald-800'
                 }`}
               >
                 {lastDetection.incidentDetected
                   ? `${lastDetection.incidentType?.replace(/_/g, ' ') || 'Incident'} detected`
+                  : lastDetection.rateLimited
+                  ? 'Rate Limit / Quota Reached'
+                  : lastDetection.analysisError
+                  ? 'Analysis Notice'
                   : 'No Anomaly / Nominal'}
               </span>
             </div>

@@ -13,10 +13,13 @@ export interface DetectionResult {
     box2d: [number, number, number, number]; // [ymin, xmin, ymax, xmax] normalized 0-1000
   }>;
   isDemoSimulation?: boolean;
+  rateLimited?: boolean;
+  analysisError?: boolean;
+  modelUsed?: string;
 }
 
 let lastCallTimestamp = 0;
-const MIN_CALL_INTERVAL_MS = 4200; // Keep safely below 15 RPM free-tier limit
+const MIN_CALL_INTERVAL_MS = Number(process.env.GEMINI_MIN_INTERVAL_MS || 5000); // Stay safely within free-tier RPM limits
 
 export async function analyzeSecurityFrame(
   base64Image: string,
@@ -96,9 +99,13 @@ Identify if any of these specific anomalies are present:
 
 Return ONLY a valid JSON object matching the requested schema. If no genuine security threat is visible in the frame, set "incidentDetected": false and "incidentType": "none". Never hallucinate a weapon or critical threat if not clearly visible.`;
 
-    const modelsToTry = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-flash-latest'];
+    const configuredModel = process.env.GEMINI_MODEL?.trim();
+    const modelsToTry = configuredModel
+      ? [configuredModel, 'gemini-2.5-flash-lite', 'gemini-2.5-flash'].filter((v, i, a) => a.indexOf(v) === i)
+      : ['gemini-2.5-flash-lite', 'gemini-2.5-flash'];
     let lastError: any = null;
     let response: any = null;
+    let usedModel = '';
 
     for (const model of modelsToTry) {
       try {
@@ -175,11 +182,12 @@ Return ONLY a valid JSON object matching the requested schema. If no genuine sec
         });
 
         if (response && response.text) {
+          usedModel = model;
           break; // Successfully generated content!
         }
       } catch (err: any) {
         lastError = err;
-        console.warn(`[AcuVision AI Vision: ${model} failed, attempting fallback]:`, err.status || err.message?.substring(0, 100));
+        console.warn(`[AcuVision AI Vision: ${model} failed, attempting fallback]:`, err.status || err.message?.substring(0, 120));
       }
     }
 
@@ -187,22 +195,30 @@ Return ONLY a valid JSON object matching the requested schema. If no genuine sec
       throw lastError || new Error('All vision models temporarily unavailable');
     }
 
+    lastCallTimestamp = Date.now();
     const parsed: DetectionResult = JSON.parse(response.text || '{}');
-    return parsed;
+    return { ...parsed, modelUsed: usedModel };
   } catch (err: any) {
-    console.error('[Gemini Vision API Error]:', err.message);
-    if (err?.message?.includes('429') || err?.status === 429) {
+    lastCallTimestamp = Date.now();
+    const rawMsg = err?.message || 'Temporarily unavailable';
+    console.error('[Gemini Vision API Error]:', rawMsg);
+    if (rawMsg.includes('429') || err?.status === 429 || rawMsg.toLowerCase().includes('quota') || rawMsg.toLowerCase().includes('resource_exhausted')) {
       return {
         incidentDetected: false,
         incidentType: 'none',
         confidence: 0,
         severity: 'low',
-        summary: 'Cloud AI rate limiter active (15 RPM free tier limit).',
-        details: 'The surveillance edge continues running local motion, zone tripwires, and curfew rules safely.',
-        suggestedAction: 'Allow rate timer to cycle or rely on edge agent detection.',
+        rateLimited: true,
+        analysisError: true,
+        summary: 'Gemini API rate limit or daily quota reached (HTTP 429).',
+        details: `Gemini response: ${rawMsg.slice(0, 220)}. Wait ~60 seconds before scanning again or check your Google AI Studio quota/billing.`,
+        suggestedAction: 'Pause Auto-Patrol for 60 seconds or use a Gemini API key with available quota.',
       };
     }
-    return getNeutralDetection(`AI Vision evaluation error: ${err.message || 'Temporarily unavailable'}`);
+    return {
+      ...getNeutralDetection(`AI Vision evaluation error: ${rawMsg.slice(0, 220)}`),
+      analysisError: true,
+    };
   }
 }
 
