@@ -1,0 +1,226 @@
+import { GoogleGenAI, Type } from '@google/genai';
+
+export interface DetectionResult {
+  incidentDetected: boolean;
+  incidentType: 'accident' | 'late_night_arrival' | 'fighting' | 'stealing' | 'weapon' | 'loitering' | 'perimeter_intrusion' | 'camera_tamper' | 'fire_smoke' | 'face_concealment' | 'suspicious_package' | 'none';
+  confidence: number;
+  severity: 'low' | 'medium' | 'high' | 'critical';
+  summary: string;
+  details: string;
+  suggestedAction: string;
+  boundingBoxes?: Array<{
+    label: string;
+    box2d: [number, number, number, number]; // [ymin, xmin, ymax, xmax] normalized 0-1000
+  }>;
+  isDemoSimulation?: boolean;
+}
+
+let lastCallTimestamp = 0;
+const MIN_CALL_INTERVAL_MS = 4200; // Keep safely below 15 RPM free-tier limit
+
+export async function analyzeSecurityFrame(
+  base64Image: string,
+  incidentHint?: string
+): Promise<DetectionResult> {
+  const apiKey = process.env.GEMINI_API_KEY;
+
+  if (!base64Image) {
+    return getNeutralDetection('Empty frame provided for analysis');
+  }
+
+  let cleanBase64 = '';
+  let mimeType = 'image/jpeg';
+
+  // Check if an HTTP URL was sent
+  if (base64Image.startsWith('http://') || base64Image.startsWith('https://')) {
+    try {
+      const response = await fetch(base64Image);
+      if (response.ok) {
+        const arrayBuffer = await response.arrayBuffer();
+        cleanBase64 = Buffer.from(arrayBuffer).toString('base64');
+        mimeType = response.headers.get('content-type') || 'image/jpeg';
+      } else {
+        return getNeutralDetection('Failed to fetch remote camera frame snapshot');
+      }
+    } catch (err) {
+      console.warn('Failed to fetch image URL for Gemini analysis:', err);
+      return getNeutralDetection('Failed to fetch remote camera frame snapshot');
+    }
+  } else {
+    // Data URI or raw base64 string
+    const match = base64Image.match(/^data:([^;]+);base64,(.+)$/);
+    if (match) {
+      mimeType = match[1];
+      cleanBase64 = match[2];
+    } else {
+      cleanBase64 = base64Image.replace(/^data:image\/\w+;base64,/, '');
+    }
+  }
+
+  // Ensure cleanBase64 is non-empty
+  if (!cleanBase64 || cleanBase64.startsWith('http') || cleanBase64.length < 50) {
+    return getNeutralDetection('Invalid image data stream');
+  }
+
+  // If no Gemini API key configured, return honest neutral detection (NO fake canned weapon hallucinations!)
+  if (!apiKey) {
+    return getNeutralDetection('Gemini API key not configured on server. Real-time edge motion and curfew rules active.');
+  }
+
+  // Server-side rate limiter: ensure at least 4.2 seconds between Gemini calls (max 14/min < 15 RPM)
+  const now = Date.now();
+  const timeSinceLast = now - lastCallTimestamp;
+  if (timeSinceLast < MIN_CALL_INTERVAL_MS) {
+    await new Promise((resolve) => setTimeout(resolve, MIN_CALL_INTERVAL_MS - timeSinceLast));
+  }
+  lastCallTimestamp = Date.now();
+
+  try {
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+
+    const prompt = `You are AcuVision AI, an edge CCTV security incident analyzer.
+Inspect this surveillance camera frame for high-risk anomalies, security threats, and safety incidents.
+Identify if any of these specific anomalies are present:
+
+1. "fighting": Violent physical altercation, two or more people pushing, striking, grappling, wrestling, physical struggle, aggression, or throwing punches. If you see individuals engaged in physical confrontation or brawl, flag as "fighting" (severity: "critical" or "high", incidentDetected: true) and draw bounding boxes around subjects.
+2. "weapon": Any knife, blade, kitchen knife, box cutter, firearm, club, or dangerous weapon displayed or brandished.
+3. "accident": Human slips, falls, person lying on the ground/floor, head injury posture, medical collapse, or vehicle crash. If someone is horizontal on the floor or slumped over unnaturally, classify as "accident" (severity: "critical").
+4. "late_night_arrival": After-hours entrance, person in pitch-dark or infrared illuminated environment, or curfew window trespasser.
+5. "stealing": Shoplifting, reaching into cashier drawer, pocketing merchandise or valuables, stuffing items into a jacket/backpack, or purse snatching.
+6. "fire_smoke": Visible open flames, lighter flame, smoke haze, or electrical fire hazard.
+7. "face_concealment": Individual covering or concealing their face, mouth, or nose with cloth, fabric, handkerchief, scarf, shirt/collar pulled over mouth, mask, balaclava, ski mask, bandanna, or motorcycle helmet. If a person is holding a cloth or fabric in front of their mouth or nose or actively hiding their facial identity from the surveillance camera, classify as "face_concealment" (severity: "high" or "critical", incidentDetected: true) and draw bounding boxes around their face and upper body.
+8. "camera_tamper": Hand or object physically covering, spraying, or blocking the camera lens.
+9. "loitering": Prolonged hovering in restricted doorways or ATMs.
+10. "perimeter_intrusion": Climbing or jumping across fences, gates, or virtual tripwire lines.
+11. "none": Normal everyday civilian activity with no threat, fight, weapon, fall, or anomaly.
+
+Return ONLY a valid JSON object matching the requested schema. If no genuine security threat is visible in the frame, set "incidentDetected": false and "incidentType": "none". Never hallucinate a weapon or critical threat if not clearly visible.`;
+
+    const modelsToTry = ['gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-flash-latest'];
+    let lastError: any = null;
+    let response: any = null;
+
+    for (const model of modelsToTry) {
+      try {
+        response = await ai.models.generateContent({
+          model,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType,
+                  data: cleanBase64,
+                },
+              },
+              { text: prompt },
+            ],
+          },
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                incidentDetected: { type: Type.BOOLEAN },
+                incidentType: {
+                  type: Type.STRING,
+                  enum: [
+                    'accident',
+                    'late_night_arrival',
+                    'fighting',
+                    'stealing',
+                    'weapon',
+                    'loitering',
+                    'perimeter_intrusion',
+                    'camera_tamper',
+                    'fire_smoke',
+                    'face_concealment',
+                    'suspicious_package',
+                    'none',
+                  ],
+                },
+                confidence: { type: Type.NUMBER },
+                severity: {
+                  type: Type.STRING,
+                  enum: ['low', 'medium', 'high', 'critical'],
+                },
+                summary: { type: Type.STRING },
+                details: { type: Type.STRING },
+                suggestedAction: { type: Type.STRING },
+                boundingBoxes: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      label: { type: Type.STRING },
+                      box2d: {
+                        type: Type.ARRAY,
+                        items: { type: Type.NUMBER },
+                      },
+                    },
+                    required: ['label', 'box2d'],
+                  },
+                },
+              },
+              required: [
+                'incidentDetected',
+                'incidentType',
+                'confidence',
+                'severity',
+                'summary',
+                'details',
+                'suggestedAction',
+              ],
+            },
+          },
+        });
+
+        if (response && response.text) {
+          break; // Successfully generated content!
+        }
+      } catch (err: any) {
+        lastError = err;
+        console.warn(`[AcuVision AI Vision: ${model} failed, attempting fallback]:`, err.status || err.message?.substring(0, 100));
+      }
+    }
+
+    if (!response || !response.text) {
+      throw lastError || new Error('All vision models temporarily unavailable');
+    }
+
+    const parsed: DetectionResult = JSON.parse(response.text || '{}');
+    return parsed;
+  } catch (err: any) {
+    console.error('[Gemini Vision API Error]:', err.message);
+    if (err?.message?.includes('429') || err?.status === 429) {
+      return {
+        incidentDetected: false,
+        incidentType: 'none',
+        confidence: 0,
+        severity: 'low',
+        summary: 'Cloud AI rate limiter active (15 RPM free tier limit).',
+        details: 'The surveillance edge continues running local motion, zone tripwires, and curfew rules safely.',
+        suggestedAction: 'Allow rate timer to cycle or rely on edge agent detection.',
+      };
+    }
+    return getNeutralDetection(`AI Vision evaluation error: ${err.message || 'Temporarily unavailable'}`);
+  }
+}
+
+function getNeutralDetection(message: string): DetectionResult {
+  return {
+    incidentDetected: false,
+    incidentType: 'none',
+    confidence: 0,
+    severity: 'low',
+    summary: 'No active threat identified in this sampled frame.',
+    details: message,
+    suggestedAction: 'Continue surveillance monitoring.',
+  };
+}

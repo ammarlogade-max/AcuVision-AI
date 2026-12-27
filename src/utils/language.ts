@@ -1,0 +1,93 @@
+export type AppLanguage = 'en' | 'hi';
+
+export const TRANSLATIONS = {
+  en: {
+    appName: 'AcuVision AI',
+    tagline: 'Smart CCTV Security for Your Shop & Home',
+    allSafe: 'ALL SAFE & SECURE',
+    allSafeDesc: 'No suspicious movement or danger detected right now.',
+    dangerAlert: 'DANGER ALERT DETECTED',
+    dangerDesc: 'Immediate attention required! Check video snapshot below.',
+    liveCameras: 'Live Camera',
+    matrix: '4 Cameras',
+    alerts: 'Alerts',
+    overview: 'Home',
+    more: 'More Settings',
+    scanNow: 'Check Camera Now',
+    scanning: 'AI Checking Video...',
+    autoPatrol: '24/7 Auto Patrol',
+    soundAlarm: 'Sound Siren Alarm',
+    stopAlarm: 'Stop Siren',
+    speakAlert: 'Speak Aloud (Listen)',
+    falseAlarm: 'False Alarm (Mistake)',
+    markResolved: 'Everything OK (Solved)',
+    policeEvidence: 'Police & FIR Docket',
+    whatsappAlert: 'WhatsApp Alert',
+    activeCameras: 'Active Cameras',
+    todayIncidents: 'Today Incidents',
+    sharmaShop: 'Sharma Electronics & Goods',
+    switchLanguage: 'हिन्दी में देखें',
+    callGuard: 'Call Security Guard',
+    callOwner: 'Call Store Owner',
+    camera1: 'Counter & Cash Desk',
+    camera2: 'Rear Loading Dock',
+    camera3: 'Parking & Front Alley',
+    camera4: 'Warehouse & Storage',
+    fighting: 'Fight or Brawl',
+    accident: 'Slip and Fall Accident',
+    stealing: 'Theft / Hand in Drawer',
+    weapon: 'Knife or Weapon Spotted',
+    late_night_arrival: 'Late Night Curfew Trespasser',
+    none: 'Normal Civilian Activity',
+  },
+  hi: {
+    appName: 'एक्यूविज़न AI',
+    tagline: 'आपकी दुकान और गोदाम की स्मार्ट सुरक्षा',
+    allSafe: 'सब सुरक्षित है (ALL SAFE)',
+    allSafeDesc: 'इस समय कोई खतरा या संदिग्ध गतिविधि नहीं है।',
+    dangerAlert: 'खतरे की चेतावनी (ALERT)',
+    dangerDesc: 'तुरंत ध्यान दें! नीचे दिए गए वीडियो और फोटो को देखें।',
+    liveCameras: 'लाइव कैमरा',
+    matrix: '4 कैमरे देखें',
+    alerts: 'सूचनाएं',
+    overview: 'मुख्य पृष्ठ (होम)',
+    more: 'अन्य सेटिंग्स',
+    scanNow: 'अभी कैमरा जांचें',
+    scanning: 'AI वीडियो जांच रहा है...',
+    autoPatrol: 'लगातार पहरेदारी (24/7)',
+    soundAlarm: 'सायरन सायरन बजाएं',
+    stopAlarm: 'सायरन बंद करें',
+    speakAlert: 'आवाज़ में सुनें (बोलकर बताएं)',
+    falseAlarm: 'गलत अलार्म (कुछ नहीं हुआ)',
+    markResolved: 'सब ठीक है (समाधान हुआ)',
+    policeEvidence: 'पुलिस रिपोर्ट / FIR प्रमाण',
+    whatsappAlert: 'व्हाट्सएप पर भेजें',
+    activeCameras: 'चालू कैमरे',
+    todayIncidents: 'आज के अलर्ट',
+    sharmaShop: 'शर्मा इलेक्ट्रॉनिक्स दुकान',
+    switchLanguage: 'View in English',
+    callGuard: 'गार्ड को फोन करें',
+    callOwner: 'मालिक को फोन करें',
+    camera1: 'गल्ला व बिलिंग काउंटर',
+    camera2: 'पीछे का गोदाम गेट',
+    camera3: 'दुकान के बाहर पार्किंग',
+    camera4: 'अंदर का स्टोरेज',
+    fighting: 'मारपीट या झगड़ा',
+    accident: 'फिसल कर गिरना / दुर्घटना',
+    stealing: 'चोरी / गल्ले में हाथ डालना',
+    weapon: 'चाकू या हथियार',
+    late_night_arrival: 'रात में अनाधिकृत प्रवेश',
+    none: 'सामान्य स्थिति',
+  },
+};
+
+export function speakNotification(text: string, lang: AppLanguage = 'en') {
+  if (!('speechSynthesis' in window)) return;
+  window.speechSynthesis.cancel();
+
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.lang = lang === 'hi' ? 'hi-IN' : 'en-US';
+  utterance.rate = 0.95;
+  utterance.pitch = 1.0;
+  window.speechSynthesis.speak(utterance);
+}
