@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { X, Camera as CameraIcon, Check, AlertCircle, RefreshCw, Eye, EyeOff, Radio } from 'lucide-react';
 import { Camera } from '../types/index.ts';
+import { apiFetch } from '../utils/api.ts';
 
 interface AddCameraModalProps {
   isOpen: boolean;
@@ -52,7 +53,7 @@ export const AddCameraModal: React.FC<AddCameraModalProps> = ({
     setTestResult('idle');
     setTestMessage('');
     try {
-      const res = await fetch('/api/test-rtsp-connection', {
+      const res = await apiFetch('/api/test-rtsp-connection', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rtspUrl }),

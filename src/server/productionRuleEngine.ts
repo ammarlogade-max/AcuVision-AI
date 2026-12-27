@@ -1,4 +1,4 @@
-import { db } from './db.ts';
+import { db, DATA_DIR } from './db.ts';
 import { eventBus } from './eventBus.ts';
 import { TrackedObject } from './trackingEngine.ts';
 import { Alert, Camera, SecurityRule } from '../types/index.ts';
@@ -13,7 +13,7 @@ export class ProductionRuleEngine {
   private snapshotDir: string;
 
   constructor() {
-    this.snapshotDir = path.join(process.cwd(), 'data', 'snapshots');
+    this.snapshotDir = path.join(DATA_DIR, 'snapshots');
     if (!fs.existsSync(this.snapshotDir)) {
       fs.mkdirSync(this.snapshotDir, { recursive: true });
     }

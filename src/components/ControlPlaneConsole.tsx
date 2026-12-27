@@ -7,6 +7,7 @@ import {
   Check, Users, Eye, Sliders, Box
 } from 'lucide-react';
 import { FleetEconomicsBenchmark } from '../types/index.ts';
+import { apiFetch } from '../utils/api.ts';
 
 export const ControlPlaneConsole: React.FC = () => {
   const [activeSubTab, setActiveSubTab] = useState<'hierarchy' | 'gateway' | 'ai_tracking' | 'events' | 'onboarding' | 'economics' | 'load_test'>('hierarchy');
@@ -44,13 +45,13 @@ export const ControlPlaneConsole: React.FC = () => {
   const fetchAllTelemetry = async () => {
     try {
       const [hRes, gRes, aRes, tRes, eRes, oRes, ecRes] = await Promise.all([
-        fetch('/api/control-plane/hierarchy'),
-        fetch('/api/stream-gateway/telemetry'),
-        fetch('/api/ai-engine/telemetry'),
-        fetch('/api/tracking/active-tracks'),
-        fetch('/api/event-bus/history'),
-        fetch('/api/observability/snapshot'),
-        fetch(`/api/control-plane/economics?cams=${selectedCamCount}`),
+        apiFetch('/api/control-plane/hierarchy'),
+        apiFetch('/api/stream-gateway/telemetry'),
+        apiFetch('/api/ai-engine/telemetry'),
+        apiFetch('/api/tracking/active-tracks'),
+        apiFetch('/api/event-bus/history'),
+        apiFetch('/api/observability/snapshot'),
+        apiFetch(`/api/control-plane/economics?cams=${selectedCamCount}`),
       ]);
 
       setHierarchyData(await hRes.json());
@@ -68,7 +69,7 @@ export const ControlPlaneConsole: React.FC = () => {
   const handleRunLocalAiBenchmark = async () => {
     setIsLocalBenching(true);
     try {
-      const res = await fetch('/api/ai-engine/benchmark', { method: 'POST' });
+      const res = await apiFetch('/api/ai-engine/benchmark', { method: 'POST' });
       setLocalBenchResult(await res.json());
     } catch (err) {
       console.error('AI benchmark failed', err);
@@ -80,7 +81,7 @@ export const ControlPlaneConsole: React.FC = () => {
   const handleRunStressTest = async () => {
     setIsStressTesting(true);
     try {
-      const res = await fetch('/api/observability/stress-test', {
+      const res = await apiFetch('/api/observability/stress-test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ cameraCount: stressTargetCount }),
@@ -98,7 +99,7 @@ export const ControlPlaneConsole: React.FC = () => {
     setIsDiscovering(true);
     setDiscoveryResult(null);
     try {
-      const res = await fetch('/api/mass-onboarding/discover-nvr', {
+      const res = await apiFetch('/api/mass-onboarding/discover-nvr', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

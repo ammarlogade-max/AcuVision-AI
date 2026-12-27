@@ -1,5 +1,6 @@
 import { spawn, ChildProcess } from 'child_process';
 import { Camera, HealthTelemetry } from '../types/index.ts';
+import { FFMPEG_BIN } from './cloudDirectStreamer.ts';
 
 export interface StreamConsumer {
   id: string;
@@ -97,7 +98,7 @@ export class StreamGateway {
     ];
 
     try {
-      const proc = spawn('/usr/bin/ffmpeg', args, { stdio: ['ignore', 'pipe', 'ignore'] });
+      const proc = spawn(FFMPEG_BIN, args, { stdio: ['ignore', 'pipe', 'ignore'] });
       session.process = proc;
       session.status = 'active';
       session.reconnectAttempts = 0;

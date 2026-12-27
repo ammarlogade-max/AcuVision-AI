@@ -7,6 +7,7 @@ import {
 import { Camera } from '../types/index.ts';
 import { playSecurityTone } from '../utils/audioAlert.ts';
 import { AppLanguage, TRANSLATIONS, speakNotification } from '../utils/language.ts';
+import { apiUrl } from '../utils/api.ts';
 
 interface ActiveTwoWayTalkbackProps {
   cameras: Camera[];
@@ -155,7 +156,7 @@ export const ActiveTwoWayTalkback: React.FC<ActiveTwoWayTalkbackProps> = ({
             >
               {activeCamera?.rtspUrl ? (
                 <img
-                  src={`/api/cameras/${activeCamera.id}/stream`}
+                  src={apiUrl(`/api/cameras/${activeCamera.id}/live-stream`)}
                   alt="PTZ View"
                   className="w-full h-full object-cover"
                   onError={(e) => {

@@ -23,6 +23,7 @@ import { SubscriptionBillingModal } from './SubscriptionBillingModal.tsx';
 import { CloudDirectSetupModal } from './CloudDirectSetupModal.tsx';
 import { LiveStreamModal } from './LiveStreamModal.tsx';
 import { AlertRingtoneModal } from './AlertRingtoneModal.tsx';
+import { apiFetch, apiUrl } from '../utils/api.ts';
 import { AcuVisionConnectorModal } from './AcuVisionConnectorModal.tsx';
 import { ExecutionReliabilityCenter } from './ExecutionReliabilityCenter.tsx';
 import { playSecurityTone, getCustomRingtone, getActiveRingtoneId, stopAllAlertSounds } from '../utils/audioAlert.ts';
@@ -148,7 +149,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
     };
 
     try {
-      const res = await fetch('/api/cameras', {
+      const res = await apiFetch('/api/cameras', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(deviceCam),
@@ -432,7 +433,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                     <div className="relative aspect-video bg-black overflow-hidden">
                       {alert.snapshotUrl ? (
                         <img
-                          src={alert.snapshotUrl}
+                          src={apiUrl(alert.snapshotUrl)}
                           alt={alert.incidentType}
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform"
                         />
@@ -536,7 +537,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                       className="w-24 sm:w-36 aspect-video rounded-xl overflow-hidden bg-black shrink-0 cursor-pointer relative group border border-slate-200 dark:border-slate-800"
                     >
                       <img
-                        src={alert.snapshotUrl}
+                        src={apiUrl(alert.snapshotUrl)}
                         alt={alert.incidentType}
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform"
                       />

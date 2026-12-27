@@ -5,6 +5,7 @@ import {
   Lock, Unlock, Filter, ExternalLink, Activity, Server, FileText, Ban
 } from 'lucide-react';
 import { CustomerSite, InstallerLead, ActivationCode, AuditLog, Alert } from '../types/index.ts';
+import { apiUrl } from '../utils/api.ts';
 
 interface SuperAdminDashboardProps {
   sites: CustomerSite[];
@@ -419,7 +420,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
               >
                 <div className="flex items-start gap-3">
                   <img
-                    src={item.snapshotUrl}
+                    src={apiUrl(item.snapshotUrl)}
                     alt={item.incidentType}
                     className="w-20 h-14 object-cover rounded bg-black border border-slate-800"
                   />

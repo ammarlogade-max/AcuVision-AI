@@ -5,6 +5,7 @@ import {
   Plus, ShieldCheck, Wifi
 } from 'lucide-react';
 import { Camera as CameraType, Alert, IncidentType } from '../types/index.ts';
+import { apiFetch, apiUrl } from '../utils/api.ts';
 
 interface CameraMatrixWallProps {
   cameras: CameraType[];
@@ -58,7 +59,7 @@ export const CameraMatrixWall: React.FC<CameraMatrixWallProps> = ({
 
       let data: any = null;
       try {
-        const res = await fetch('/api/detect-incident', {
+        const res = await apiFetch('/api/detect-incident', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -238,7 +239,7 @@ export const CameraMatrixWall: React.FC<CameraMatrixWallProps> = ({
               <div className="w-full h-full flex flex-col items-center justify-center bg-slate-950 text-slate-400 p-4 relative">
                 {cam.rtspUrl ? (
                   <img
-                    src={`/api/cameras/${cam.id}/stream`}
+                    src={apiUrl(`/api/cameras/${cam.id}/live-stream`)}
                     alt={cam.name}
                     className="w-full h-full object-cover filter contrast-[1.05] brightness-95 absolute inset-0"
                     onError={(e) => {

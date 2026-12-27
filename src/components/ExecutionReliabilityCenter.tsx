@@ -21,6 +21,7 @@ import {
   Clock,
   Sparkles,
 } from 'lucide-react';
+import { apiFetch } from '../utils/api.ts';
 import { Camera } from '../types/index.ts';
 
 interface IngestionProfile {
@@ -97,7 +98,7 @@ export const ExecutionReliabilityCenter: React.FC<ExecutionReliabilityCenterProp
 
   const fetchTelemetry = async () => {
     try {
-      const res = await fetch('/api/reliability/telemetry');
+      const res = await apiFetch('/api/reliability/telemetry');
       if (res.ok) {
         const data = await res.json();
         setProfiles(data.profiles || []);
@@ -121,7 +122,7 @@ export const ExecutionReliabilityCenter: React.FC<ExecutionReliabilityCenterProp
 
   const handleSelectProfile = async (profileId: 'eco' | 'standard' | 'ultra') => {
     try {
-      const res = await fetch('/api/reliability/profile', {
+      const res = await apiFetch('/api/reliability/profile', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ profileId }),
@@ -141,7 +142,7 @@ export const ExecutionReliabilityCenter: React.FC<ExecutionReliabilityCenterProp
     const updated = { ...falseAlarmConfig, [key]: !falseAlarmConfig[key] };
     setFalseAlarmConfig(updated);
     try {
-      await fetch('/api/reliability/false-alarm-config', {
+      await apiFetch('/api/reliability/false-alarm-config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updated),
@@ -155,7 +156,7 @@ export const ExecutionReliabilityCenter: React.FC<ExecutionReliabilityCenterProp
     setIsSimulatingGlitch(true);
     setGlitchMessage('Simulating router packet loss & 2-second Wi-Fi drop...');
     try {
-      const res = await fetch('/api/reliability/simulate-glitch', {
+      const res = await apiFetch('/api/reliability/simulate-glitch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ cameraId: camId }),
@@ -180,7 +181,7 @@ export const ExecutionReliabilityCenter: React.FC<ExecutionReliabilityCenterProp
   const handleRunScenario = async (scenario: string) => {
     setTestingScenario(scenario);
     try {
-      const res = await fetch('/api/reliability/test-scenario', {
+      const res = await apiFetch('/api/reliability/test-scenario', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ scenario }),

@@ -4,6 +4,7 @@ import {
   MapPin, Clock, Camera, AlertTriangle, Hash, Stamp 
 } from 'lucide-react';
 import { Alert } from '../types/index.ts';
+import { apiUrl } from '../utils/api.ts';
 
 interface IncidentEvidenceModalProps {
   alert: Alert;
@@ -126,7 +127,7 @@ export const IncidentEvidenceModal: React.FC<IncidentEvidenceModalProps> = ({
 
             <div className="relative aspect-video bg-black rounded-xl overflow-hidden border-2 border-slate-700">
               <img
-                src={alert.snapshotUrl}
+                src={apiUrl(alert.snapshotUrl)}
                 alt={alert.summary}
                 className="w-full h-full object-cover"
               />

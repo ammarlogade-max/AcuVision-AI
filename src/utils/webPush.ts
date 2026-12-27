@@ -1,3 +1,5 @@
+import { apiFetch } from './api.ts';
+
 // AcuVision AI - Real Web Push API Client
 export async function registerServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
@@ -46,7 +48,7 @@ export async function subscribeToWebPush(siteId: string = 'site-01'): Promise<{ 
 
     // Save subscription to backend
     if (subscription) {
-      await fetch('/api/push/subscribe', {
+      await apiFetch('/api/push/subscribe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import { Camera as CameraType, Alert, IncidentType } from '../types/index.ts';
 import { stopAllAlertSounds, subscribeAlarmState, toggleAlarmMuted } from '../utils/audioAlert.ts';
+import { apiFetch, apiUrl } from '../utils/api.ts';
 
 interface LiveCameraPlayerProps {
   cameras: CameraType[];
@@ -51,7 +52,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
   // IP Stream URL State
   const [ipStreamUrl, setIpStreamUrl] = useState<string>(
     activeCamera?.rtspUrl 
-      ? (activeCamera.rtspUrl.startsWith('http') ? activeCamera.rtspUrl : `/api/cameras/${activeCamera.id}/stream`)
+      ? (activeCamera.rtspUrl.startsWith('http') ? activeCamera.rtspUrl : apiUrl(`/api/cameras/${activeCamera.id}/live-stream`))
       : ''
   );
   const [ipStreamName, setIpStreamName] = useState<string>(activeCamera?.name || 'Live CCTV Feed');
@@ -101,7 +102,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
           setFeedMode('webcam');
           startWebcam();
         } else if (cam.rtspUrl) {
-          setIpStreamUrl(cam.rtspUrl.startsWith('http') ? cam.rtspUrl : `/api/cameras/${cam.id}/live-stream`);
+          setIpStreamUrl(cam.rtspUrl.startsWith('http') ? cam.rtspUrl : apiUrl(`/api/cameras/${cam.id}/live-stream`));
           setFeedMode('ip_stream');
         }
       }
@@ -301,7 +302,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
       } else if (feedMode === 'ip_stream') {
         if (activeCamera) {
           try {
-            const snapRes = await fetch(`/api/cameras/${activeCamera.id}/snapshot`);
+            const snapRes = await apiFetch(`/api/cameras/${activeCamera.id}/snapshot`);
             if (snapRes.ok) {
               const blob = await snapRes.blob();
               base64Image = await new Promise((resolve) => {
@@ -344,7 +345,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
 
       let data: any = null;
       try {
-        const res = await fetch('/api/detect-incident', {
+        const res = await apiFetch('/api/detect-incident', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -615,7 +616,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
           <>
             {activeCamera ? (
               <img
-                src={`/api/cameras/${activeCamera.id}/live-stream`}
+                src={apiUrl(`/api/cameras/${activeCamera.id}/live-stream`)}
                 alt={activeCamera.name}
                 className="w-full h-full object-contain"
                 onError={() => {

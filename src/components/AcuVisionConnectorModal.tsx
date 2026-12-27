@@ -7,6 +7,7 @@ import {
   Smartphone, Copy, CheckCheck, Wifi
 } from 'lucide-react';
 import { Camera } from '../types/index.ts';
+import { apiFetch } from '../utils/api.ts';
 
 interface AcuVisionConnectorModalProps {
   isOpen: boolean;
@@ -87,7 +88,7 @@ export const AcuVisionConnectorModal: React.FC<AcuVisionConnectorModalProps> = (
         ],
       };
 
-      const res = await fetch('/api/cameras', {
+      const res = await apiFetch('/api/cameras', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(deviceCam),
@@ -124,7 +125,7 @@ export const AcuVisionConnectorModal: React.FC<AcuVisionConnectorModalProps> = (
     setIsTesting(true);
 
     try {
-      const res = await fetch('/api/connector/test-nvr', {
+      const res = await apiFetch('/api/connector/test-nvr', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -209,7 +210,7 @@ export const AcuVisionConnectorModal: React.FC<AcuVisionConnectorModalProps> = (
     setErrorMsg(null);
 
     try {
-      const res = await fetch('/api/connector/provision-cameras', {
+      const res = await apiFetch('/api/connector/provision-cameras', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

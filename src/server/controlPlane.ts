@@ -1,14 +1,20 @@
 import crypto from 'crypto';
+import fs from 'fs';
 import os from 'os';
+import path from 'path';
 import { 
   TenantOrganization, NvrDevice, ManagedCamera, 
   FleetEconomicsBenchmark, AIProfileType, ConnectivityMode 
 } from '../types/index.ts';
-import { db } from './db.ts';
+import { db, DATA_DIR } from './db.ts';
 
-// Secret Vault encryption key (derived from environment or secure constant)
-const VAULT_SECRET = process.env.VAULT_SECRET_KEY || 'acuvision-kms-secure-vault-key-2026';
+// Secret Vault encryption key (must be set via VAULT_SECRET_KEY in production)
+const VAULT_SECRET = process.env.VAULT_SECRET_KEY || 'acuvision-dev-vault-key-change-in-prod';
+if (process.env.NODE_ENV === 'production' && !process.env.VAULT_SECRET_KEY) {
+  console.warn('[ControlPlane] WARNING: VAULT_SECRET_KEY is not set; using ephemeral fallback.');
+}
 const ALGORITHM = 'aes-256-cbc';
+const CONTROL_PLANE_FILE = path.join(DATA_DIR, 'control-plane.json');
 
 export class SecretVault {
   public static encrypt(text: string): string {
@@ -47,7 +53,48 @@ export class ControlPlaneService {
   private simulatedCameras: ManagedCamera[] = [];
 
   constructor() {
+    this.loadPersistedControlPlane();
+  }
+
+  private loadPersistedControlPlane() {
+    try {
+      if (fs.existsSync(CONTROL_PLANE_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(CONTROL_PLANE_FILE, 'utf-8'));
+        for (const org of parsed.organizations || []) {
+          this.organizations.set(org.id, org);
+        }
+        for (const nvr of parsed.nvrs || []) {
+          this.nvrs.set(nvr.id, nvr);
+        }
+        if (this.organizations.size > 0) return;
+      }
+    } catch (err) {
+      console.warn('[ControlPlane] Failed to load persisted state, seeding defaults:', err);
+    }
     this.seedDefaultTenants();
+    this.persistControlPlane();
+  }
+
+  private persistControlPlane() {
+    try {
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      fs.writeFileSync(
+        CONTROL_PLANE_FILE,
+        JSON.stringify(
+          {
+            organizations: Array.from(this.organizations.values()),
+            nvrs: Array.from(this.nvrs.values()),
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+    } catch (err) {
+      console.error('[ControlPlane] Failed to persist state:', err);
+    }
   }
 
   private seedDefaultTenants() {
@@ -101,6 +148,7 @@ export class ControlPlaneService {
       secretVaultKeyId: SecretVault.encrypt(plainPassword),
     };
     this.nvrs.set(created.id, created);
+    this.persistControlPlane();
     return created;
   }
 

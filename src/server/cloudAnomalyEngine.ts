@@ -1,4 +1,4 @@
-import { db } from './db.ts';
+import { db, DATA_DIR } from './db.ts';
 import { captureRtspSnapshot, testTcpSocket } from './cloudDirectStreamer.ts';
 import { Alert, Camera } from '../types/index.ts';
 import fs from 'fs';
@@ -19,7 +19,7 @@ class CloudAnomalyEngine {
   private snapshotDir: string;
 
   constructor() {
-    this.snapshotDir = path.join(process.cwd(), 'data', 'snapshots');
+    this.snapshotDir = path.join(DATA_DIR, 'snapshots');
     if (!fs.existsSync(this.snapshotDir)) {
       fs.mkdirSync(this.snapshotDir, { recursive: true });
     }

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X, Maximize2, Minimize2, Shield, RefreshCw, Radio, ArrowLeft, Wifi } from 'lucide-react';
 import { Camera } from '../types/index.ts';
+import { apiUrl } from '../utils/api.ts';
 
 interface LiveStreamModalProps {
   camera: Camera | null;
@@ -98,7 +99,7 @@ export const LiveStreamModal: React.FC<LiveStreamModalProps> = ({
           {/* Live MJPEG Stream from Cloud Server FFmpeg */}
           <img
             key={streamKey}
-            src={`/api/cameras/${camera.id}/live-stream?t=${streamKey}`}
+            src={apiUrl(`/api/cameras/${camera.id}/live-stream?t=${streamKey}`)}
             alt={camera.name}
             className="w-full h-full object-contain select-none"
             onError={(e) => {

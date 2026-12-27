@@ -62,7 +62,7 @@ export interface DatabaseSchema {
   agentHeartbeats: Record<string, { lastSeen: string; cpu: number; fps: number; online: boolean; fingerprint: string }>;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+export const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'));
 const DB_FILE = path.resolve(DATA_DIR, 'acuvision-store.json');
 
 const INITIAL_USERS: UserAccount[] = [

@@ -1,8 +1,21 @@
-import { spawn, ChildProcess } from 'child_process';
+import { spawn, spawnSync, ChildProcess } from 'child_process';
 import { Request, Response } from 'express';
 import net from 'net';
-import fs from 'fs';
-import path from 'path';
+
+export const FFMPEG_BIN = process.env.FFMPEG_PATH || 'ffmpeg';
+
+let cachedFfmpegAvailable: boolean | null = null;
+
+export function isFfmpegAvailable(): boolean {
+  if (cachedFfmpegAvailable !== null) return cachedFfmpegAvailable;
+  try {
+    const check = spawnSync(FFMPEG_BIN, ['-version'], { stdio: 'ignore', timeout: 3000 });
+    cachedFfmpegAvailable = check.status === 0;
+  } catch {
+    cachedFfmpegAvailable = false;
+  }
+  return cachedFfmpegAvailable;
+}
 
 export interface RtspCheckResult {
   reachable: boolean;
@@ -57,7 +70,7 @@ export function captureRtspSnapshot(rtspUrl: string, timeoutMs: number = 6000): 
       'pipe:1'
     ];
 
-    const ffmpeg = spawn('/usr/bin/ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const ffmpeg = spawn(FFMPEG_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     const chunks: Buffer[] = [];
     let errOutput = '';
     let isDone = false;
@@ -127,7 +140,7 @@ export function streamRtspMjpeg(rtspUrl: string, req: Request, res: Response, ca
     'pipe:1'
   ];
 
-  let ffmpeg: ChildProcess | null = spawn('/usr/bin/ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  let ffmpeg: ChildProcess | null = spawn(FFMPEG_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
 
   ffmpeg.stdout?.pipe(res);
 

@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { playSecurityTone } from '../utils/audioAlert.ts';
 import { AppLanguage, TRANSLATIONS, speakNotification } from '../utils/language.ts';
+import { apiUrl } from '../utils/api.ts';
 
 export interface VehicleLogEntry {
   id: string;
@@ -263,7 +264,7 @@ export const VehicleAnprPlateLog: React.FC<VehicleAnprPlateLogProps> = ({
 
             <div className="aspect-video bg-black rounded-xl overflow-hidden border border-slate-800 relative">
               <img
-                src={selectedEntry.snapshotUrl}
+                src={apiUrl(selectedEntry.snapshotUrl)}
                 alt="Plate Capture"
                 className="w-full h-full object-cover"
               />

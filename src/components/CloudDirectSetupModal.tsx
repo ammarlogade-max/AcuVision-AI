@@ -4,6 +4,7 @@ import {
   HelpCircle, Eye, EyeOff, Camera as CameraIcon, Zap, Play 
 } from 'lucide-react';
 import { Camera } from '../types/index.ts';
+import { apiFetch } from '../utils/api.ts';
 
 interface CloudDirectSetupModalProps {
   isOpen: boolean;
@@ -50,7 +51,7 @@ export const CloudDirectSetupModal: React.FC<CloudDirectSetupModalProps> = ({
     setSnapshotPreview(null);
 
     try {
-      const res = await fetch('/api/cameras/cloud-direct-setup', {
+      const res = await apiFetch('/api/cameras/cloud-direct-setup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

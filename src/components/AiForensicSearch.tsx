@@ -5,6 +5,7 @@ import {
   MapPin, Camera, ExternalLink, ChevronRight, UserCheck 
 } from 'lucide-react';
 import { Alert, Camera as CameraType, IncidentType } from '../types/index.ts';
+import { apiUrl } from '../utils/api.ts';
 
 interface AiForensicSearchProps {
   alerts: Alert[];
@@ -240,7 +241,7 @@ export const AiForensicSearch: React.FC<AiForensicSearchProps> = ({
                 <div className="flex gap-3">
                   <div className="w-24 h-16 rounded-lg bg-black overflow-hidden border border-slate-800 shrink-0 relative">
                     <img
-                      src={alert.snapshotUrl}
+                      src={apiUrl(alert.snapshotUrl)}
                       alt={alert.summary}
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform"
                     />

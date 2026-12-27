@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { playSecurityTone } from '../utils/audioAlert.ts';
 import { AppLanguage, TRANSLATIONS, speakNotification } from '../utils/language.ts';
+import { apiUrl } from '../utils/api.ts';
 
 export interface SuspectProfile {
   id: string;
@@ -159,7 +160,7 @@ export const RepeatOffenderWatchlist: React.FC<RepeatOffenderWatchlistProps> = (
                 <div className="flex items-center gap-2.5">
                   <div className="w-10 h-10 rounded-xl bg-slate-950 border border-slate-800 overflow-hidden shrink-0">
                     <img
-                      src={suspect.snapshotUrl}
+                      src={apiUrl(suspect.snapshotUrl)}
                       alt={suspect.alias}
                       className="w-full h-full object-cover"
                     />
@@ -241,7 +242,7 @@ export const RepeatOffenderWatchlist: React.FC<RepeatOffenderWatchlistProps> = (
 
             <div className="aspect-video bg-black rounded-xl overflow-hidden border border-slate-800 relative">
               <img
-                src={selectedSuspect.snapshotUrl}
+                src={apiUrl(selectedSuspect.snapshotUrl)}
                 alt="Suspect Snapshot"
                 className="w-full h-full object-cover"
               />

@@ -76,14 +76,7 @@ export async function analyzeSecurityFrame(
   lastCallTimestamp = Date.now();
 
   try {
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
+    const ai = new GoogleGenAI({ apiKey });
 
     const prompt = `You are AcuVision AI, an edge CCTV security incident analyzer.
 Inspect this surveillance camera frame for high-risk anomalies, security threats, and safety incidents.
@@ -103,7 +96,7 @@ Identify if any of these specific anomalies are present:
 
 Return ONLY a valid JSON object matching the requested schema. If no genuine security threat is visible in the frame, set "incidentDetected": false and "incidentType": "none". Never hallucinate a weapon or critical threat if not clearly visible.`;
 
-    const modelsToTry = ['gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-flash-latest'];
+    const modelsToTry = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-flash-latest'];
     let lastError: any = null;
     let response: any = null;
 

@@ -1,12 +1,13 @@
 import express, { Request, Response } from 'express';
+import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import net from 'net';
 import dotenv from 'dotenv';
-import { db } from './src/server/db.ts';
+import { db, DATA_DIR } from './src/server/db.ts';
 import { analyzeSecurityFrame } from './src/server/incidentDetector.ts';
 import { Alert, Camera, SecurityRule } from './src/types/index.ts';
-import { streamRtspMjpeg, captureRtspSnapshot, testTcpSocket } from './src/server/cloudDirectStreamer.ts';
+import { streamRtspMjpeg, captureRtspSnapshot, testTcpSocket, isFfmpegAvailable } from './src/server/cloudDirectStreamer.ts';
 import { cloudAnomalyEngine } from './src/server/cloudAnomalyEngine.ts';
 import { controlPlane } from './src/server/controlPlane.ts';
 import { connectivityRegistry } from './src/server/connectivity/ConnectivityRegistry.ts';
@@ -25,6 +26,62 @@ dotenv.config();
 const app = express();
 const PORT = process.env.PORT || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
+const AUTH_SECRET = process.env.AUTH_SECRET || process.env.VAULT_SECRET_KEY || crypto.randomBytes(32).toString('hex');
+
+if (isProduction && !process.env.AUTH_SECRET) {
+  console.warn('[Server] WARNING: AUTH_SECRET is not set; generated ephemeral signing key (tokens reset on restart).');
+}
+
+app.set('trust proxy', 1);
+
+const allowedOrigins = (process.env.CORS_ORIGINS || process.env.APP_URL || '')
+  .split(',')
+  .map((o) => o.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin) {
+    const normalizedOrigin = origin.replace(/\/+$/, '');
+    const isAllowed =
+      allowedOrigins.length === 0 ||
+      allowedOrigins.includes('*') ||
+      allowedOrigins.includes(normalizedOrigin) ||
+      /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(normalizedOrigin);
+
+    if (isAllowed) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+    }
+  }
+
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  next();
+});
+
+function signSessionToken(payload: { userId: string; role: string; timestamp: number }): string {
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(body).digest('base64url');
+  return `${body}.${sig}`;
+}
+
+function verifySessionToken(token: string): { userId: string; role: string; timestamp: number } | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', AUTH_SECRET).update(body).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  return JSON.parse(Buffer.from(body, 'base64url').toString('utf-8'));
+}
 
 // Body parsing with generous limit for camera snapshots
 app.use(express.json({ limit: '25mb' }));
@@ -48,6 +105,9 @@ app.get('/api/health', (req: Request, res: Response) => {
     uptimeSeconds: Math.round(process.uptime()),
     memoryUsageMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
     environment: isProduction ? 'production' : 'development',
+    ffmpegAvailable: isFfmpegAvailable(),
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+    dataDir: DATA_DIR,
     version: '1.2.0-z35',
   });
 });
@@ -57,6 +117,8 @@ app.get('/api/ready', (req: Request, res: Response) => {
   res.json({
     status: 'ready',
     database: 'connected',
+    ffmpegAvailable: isFfmpegAvailable(),
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     camerasCount: cameras.length,
     activeStreamSessions: streamGateway.getGatewayTelemetry().activeStreamsCount,
   });
@@ -81,8 +143,8 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
     return res.status(401).json({ error: 'Incorrect password' });
   }
 
-  // Simple token generation
-  const sessionToken = Buffer.from(JSON.stringify({ userId: user.id, role: user.role, timestamp: Date.now() })).toString('base64');
+  // Signed HMAC session token
+  const sessionToken = signSessionToken({ userId: user.id, role: user.role, timestamp: Date.now() });
   
   db.createAuditLog({
     id: `log-${Date.now()}`,
@@ -111,17 +173,19 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
 app.get('/api/auth/me', (req: Request, res: Response) => {
   const authHeader = req.headers.authorization;
   if (!authHeader) {
-    // Default to customer role if unauthenticated in preview
-    const defaultUser = db.findUserByEmail('ramesh@sharma-electronics.com');
-    return res.json({ user: defaultUser });
+    return res.status(401).json({ error: 'Authentication required' });
   }
 
   try {
-    const token = authHeader.replace(/^Bearer\s+/, '');
-    const decoded = JSON.parse(Buffer.from(token, 'base64').toString('utf-8'));
+    const token = authHeader.replace(/^Bearer\s+/i, '');
+    const decoded = verifySessionToken(token);
+    if (!decoded) {
+      return res.status(401).json({ error: 'Invalid authentication token' });
+    }
     const user = db.findUserById(decoded.userId);
     if (!user) return res.status(401).json({ error: 'Session expired' });
-    return res.json({ user });
+    const { password: _password, ...safeUser } = user;
+    return res.json({ user: safeUser });
   } catch (err) {
     return res.status(401).json({ error: 'Invalid authentication token' });
   }
@@ -382,10 +446,10 @@ app.put('/api/cameras/:id/zone', (req: Request, res: Response) => {
 // ==========================================
 
 // Serve captured snapshot images from disk
-app.use('/api/snapshots', express.static(path.join(process.cwd(), 'data', 'snapshots')));
+app.use('/api/snapshots', express.static(path.join(DATA_DIR, 'snapshots')));
 
 // Live Browser MJPEG Stream for any camera
-app.get('/api/cameras/:id/live-stream', (req: Request, res: Response) => {
+const handleLiveStream = (req: Request, res: Response) => {
   const camera = db.getCameras().find(c => c.id === req.params.id);
   if (!camera) {
     return res.status(404).send('Camera not found');
@@ -398,7 +462,10 @@ app.get('/api/cameras/:id/live-stream', (req: Request, res: Response) => {
     // Generate synthetic camera test pattern with camera name and timestamp
     streamRtspMjpeg(`testsrc=size=640x360:rate=4`, req, res, camera.name);
   }
-});
+};
+
+app.get('/api/cameras/:id/live-stream', handleLiveStream);
+app.get('/api/cameras/:id/stream', handleLiveStream);
 
 // Live Single Snapshot Grab from RTSP
 app.get('/api/cameras/:id/snapshot', async (req: Request, res: Response) => {
@@ -955,7 +1022,11 @@ app.use((err: any, req: Request, res: Response, next: any) => {
 });
 
 async function startServer() {
-  if (!isProduction) {
+  const distPath = path.resolve(process.cwd(), 'dist');
+  const backendOnly = process.env.BACKEND_ONLY === 'true';
+  const hasFrontendDist = !backendOnly && fs.existsSync(path.join(distPath, 'index.html'));
+
+  if (!isProduction && !backendOnly) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -963,21 +1034,32 @@ async function startServer() {
     });
     app.use(vite.middlewares);
     console.log('[Server] Mounted Vite development middleware');
-  } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
+  } else if (hasFrontendDist) {
     app.use(express.static(distPath));
     app.get('*', (req: Request, res: Response) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
     console.log(`[Server] Serving production static files from ${distPath}`);
+  } else {
+    app.get('/', (_req: Request, res: Response) => {
+      res.json({
+        service: 'AcuVision AI Backend API & RTSP Stream Engine',
+        status: 'running',
+        health: '/api/health',
+        ready: '/api/ready',
+      });
+    });
+    console.log('[Server] Running in BACKEND_ONLY API + RTSP Streaming mode');
   }
 
   const server = app.listen(Number(PORT), '0.0.0.0', () => {
     console.log(`=======================================================`);
     console.log(` AcuVision AI Production Full-Stack Server Running`);
     console.log(` URL: http://0.0.0.0:${PORT}`);
-    console.log(` Mode: ${isProduction ? 'PRODUCTION' : 'DEVELOPMENT'}`);
-    console.log(` Database: Persistent JSON Store (/data/acuvision-store.json)`);
+    console.log(` Mode: ${isProduction ? 'PRODUCTION' : 'DEVELOPMENT'}${backendOnly ? ' (BACKEND_ONLY)' : ''}`);
+    console.log(` Database: Persistent JSON Store (${DATA_DIR})`);
+    console.log(` FFmpeg: ${isFfmpegAvailable() ? 'READY' : 'NOT FOUND (using test fallback only if available)'}`);
+    console.log(` Gemini Vision: ${process.env.GEMINI_API_KEY ? 'CONFIGURED' : 'NOT SET'}`);
     console.log(`=======================================================`);
     
     // Start background 24/7 Cloud-Direct Anomaly & Stream Monitor
