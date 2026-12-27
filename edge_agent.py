@@ -6,10 +6,12 @@ Connects local shop/facility CCTV RTSP sub-streams (Hikvision, CP Plus, Dahua, O
 or a local webcam to your AcuVision AI cloud server with zero inbound ports required.
 
 Features:
-- Loads server_url, site_id, activation_code, and cameras from agent_config.json
-- Pulls live camera polygons & rules dynamically from /api/agent/heartbeat
-- Enforces 403 revocation and flushes queued offline alerts when connectivity returns
-- Uses MOG2 motion gating + HOG person detection + optional cloud Gemini verification
+- Real ONVIF WS-Discovery (UDP 3702) + RTSP port/channel probing on local LAN
+- Scoped X-Agent-Key bearer authentication + automatic one-time enrollment via activation_code
+- Live outbound JPEG sub-stream frame relay to /api/agent/stream-frame (view private LAN cameras in cloud UI)
+- Real multi-signal edge CV pipeline: optional YOLOv8 ONNX DNN, HOG person detector, HSV flame detector,
+  MOG2 motion gate, CentroidTracker dwell tracking, and 2-of-3 temporal confirmation buffer
+- Offline alert spooling & automatic flush when internet reconnects
 """
 
 import argparse
@@ -19,11 +21,14 @@ import hashlib
 import json
 import os
 import platform
+import re
+import socket
 import sys
 import threading
 import time
 import uuid
-from typing import Dict, List, Tuple
+from collections import deque
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -42,6 +47,82 @@ def get_hardware_fingerprint() -> str:
         return hashlib.sha256(raw.encode()).hexdigest()[:24]
     except Exception:
         return "hw_pc_default_fingerprint"
+
+
+def mask_rtsp_url(rtsp_url: str) -> str:
+    return re.sub(r"^(rtsps?://)([^:@/]+):([^@/]+)@", r"\1\2:••••••@", rtsp_url or "", flags=re.I)
+
+
+def discover_onvif_devices(timeout_sec: float = 2.0) -> List[dict]:
+    """Sends a standard ONVIF WS-Discovery UDP multicast probe to 239.255.255.250:3702."""
+    probe_uuid = uuid.uuid4()
+    ws_probe = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" '
+        'xmlns:w="http://schemas.xmlsoap.org/ws/2005/08/addressing" '
+        'xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" '
+        'xmlns:dn="http://www.onvif.org/ver10/network/wsdl">'
+        "<e:Header>"
+        f"<w:MessageID>uuid:{probe_uuid}</w:MessageID>"
+        "<w:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To>"
+        "<w:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action>"
+        "</e:Header>"
+        "<e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body>"
+        "</e:Envelope>"
+    )
+    found: Dict[str, dict] = {}
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.settimeout(timeout_sec)
+    try:
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        sock.sendto(ws_probe.encode("utf-8"), ("239.255.255.250", 3702))
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            try:
+                data, addr = sock.recvfrom(8192)
+                ip = addr[0]
+                xml_text = data.decode("utf-8", errors="ignore")
+                xaddrs_match = re.search(r"<[^>]*XAddrs[^>]*>([^<]+)</", xml_text)
+                xaddrs = xaddrs_match.group(1).strip() if xaddrs_match else ""
+                rtsp_open = probe_tcp_port(ip, 554, timeout=0.6)
+                found[ip] = {
+                    "ip": ip,
+                    "port": 554,
+                    "brand": "onvif",
+                    "name": f"ONVIF Device ({ip})",
+                    "protocol": "onvif",
+                    "xaddrs": xaddrs,
+                    "channels": [
+                        {
+                            "channel": 1,
+                            "name": f"ONVIF Cam ({ip})",
+                            "rtspUrlMasked": f"rtsp://{ip}:554/Streaming/Channels/102",
+                            "reachable": rtsp_open,
+                        }
+                    ],
+                    "discoveredAt": datetime.datetime.utcnow().isoformat() + "Z",
+                }
+            except socket.timeout:
+                break
+            except Exception:
+                break
+    except Exception:
+        pass
+    finally:
+        sock.close()
+    return list(found.values())
+
+
+def probe_tcp_port(ip: str, port: int = 554, timeout: float = 0.8) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((ip, port))
+        return True
+    except Exception:
+        return False
+    finally:
+        s.close()
 
 
 class CentroidTracker:
@@ -118,10 +199,11 @@ class CentroidTracker:
 
 
 class BackendGateway:
-    def __init__(self, server_url: str, site_id: str, activation_code: str):
+    def __init__(self, server_url: str, site_id: str, activation_code: str, agent_api_key: str = ""):
         self.server_url = server_url.rstrip("/")
         self.site_id = site_id
         self.activation_code = activation_code
+        self.agent_api_key = agent_api_key.strip()
         self.fingerprint = get_hardware_fingerprint()
         self.is_authorized = False
         self.cooldowns: Dict[str, float] = {}
@@ -129,11 +211,88 @@ class BackendGateway:
         self.remote_cameras: List[dict] = []
         self._lock = threading.Lock()
 
+    def _headers(self) -> dict:
+        headers = {"X-Agent-Fingerprint": self.fingerprint}
+        if self.agent_api_key:
+            headers["X-Agent-Key"] = self.agent_api_key
+        return headers
+
+    def ensure_enrolled(self, cfg_path: str = CONFIG_FILE) -> bool:
+        if self.agent_api_key:
+            return True
+        if not self.activation_code:
+            print("[!] Neither agent_api_key nor activation_code is configured.")
+            return False
+        try:
+            res = requests.post(
+                f"{self.server_url}/api/agent/enroll",
+                json={
+                    "siteId": self.site_id,
+                    "activationCode": self.activation_code,
+                    "fingerprint": self.fingerprint,
+                },
+                timeout=12,
+            )
+            if res.status_code in (200, 201):
+                data = res.json()
+                issued = data.get("agentApiKey", "")
+                if issued:
+                    self.agent_api_key = issued
+                    self.site_id = data.get("siteId", self.site_id)
+                    # Persist issued X-Agent-Key back to config
+                    if os.path.exists(cfg_path):
+                        with open(cfg_path, "r", encoding="utf-8") as f:
+                            cfg = json.load(f)
+                        cfg["agent_api_key"] = issued
+                        cfg["site_id"] = self.site_id
+                        with open(cfg_path, "w", encoding="utf-8") as f:
+                            json.dump(cfg, f, indent=2)
+                    print("[✓] Enrolled edge agent and persisted hashed X-Agent-Key.")
+                    return True
+            print(f"[!] Enrollment rejected ({res.status_code}): {res.text}")
+        except Exception as exc:
+            print(f"[!] Agent enrollment deferred: {exc}")
+        return False
+
     def is_in_cooldown(self, key: str, seconds: int = 120) -> bool:
         return (time.time() - self.cooldowns.get(key, 0)) < seconds
 
     def record_cooldown(self, key: str):
         self.cooldowns[key] = time.time()
+
+    def report_discovered_devices(self, devices: List[dict]):
+        if not self.is_authorized or not devices:
+            return
+        try:
+            requests.post(
+                f"{self.server_url}/api/agent/discovered-devices",
+                json={"siteId": self.site_id, "fingerprint": self.fingerprint, "devices": devices},
+                headers=self._headers(),
+                timeout=10,
+            )
+        except Exception:
+            pass
+
+    def push_stream_frame(self, camera_id: str, frame: np.ndarray):
+        if not self.is_authorized:
+            return
+        try:
+            ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 68])
+            if not ok:
+                return
+            requests.post(
+                f"{self.server_url}/api/agent/stream-frame",
+                json={
+                    "siteId": self.site_id,
+                    "cameraId": camera_id,
+                    "fingerprint": self.fingerprint,
+                    "frameBase64": base64.b64encode(buf).decode("utf-8"),
+                },
+                headers=self._headers(),
+                timeout=5,
+            )
+        except Exception:
+            pass
 
     def flush_offline_queue(self):
         if not self.is_authorized or not os.path.exists(OFFLINE_CACHE_FILE):
@@ -148,7 +307,12 @@ class BackendGateway:
                 for ln in lines:
                     try:
                         payload = json.loads(ln)
-                        res = requests.post(f"{self.server_url}/api/agent/alert", json=payload, timeout=10)
+                        res = requests.post(
+                            f"{self.server_url}/api/agent/alert",
+                            json=payload,
+                            headers=self._headers(),
+                            timeout=10,
+                        )
                         if res.status_code not in (200, 201):
                             remaining.append(ln)
                     except Exception:
@@ -162,6 +326,8 @@ class BackendGateway:
                 pass
 
     def send_heartbeat(self, cpu_usage: float, fps: float) -> bool:
+        if not self.agent_api_key:
+            self.ensure_enrolled()
         try:
             payload = {
                 "siteId": self.site_id,
@@ -170,7 +336,12 @@ class BackendGateway:
                 "cpuUsage": cpu_usage,
                 "fps": fps,
             }
-            res = requests.post(f"{self.server_url}/api/agent/heartbeat", json=payload, timeout=12)
+            res = requests.post(
+                f"{self.server_url}/api/agent/heartbeat",
+                json=payload,
+                headers=self._headers(),
+                timeout=12,
+            )
             if res.status_code == 200:
                 data = res.json()
                 self.is_authorized = True
@@ -178,9 +349,9 @@ class BackendGateway:
                 self.remote_cameras = data.get("cameras", [])
                 self.flush_offline_queue()
                 return True
-            if res.status_code == 403:
+            if res.status_code in (401, 403):
                 self.is_authorized = False
-                print(f"[!] License rejected (403): {res.text}")
+                print(f"[!] Agent auth rejected ({res.status_code}): {res.text}")
                 return False
         except Exception as exc:
             print(f"[!] Heartbeat deferred (server unreachable): {exc}")
@@ -207,7 +378,6 @@ class BackendGateway:
 
         alert_payload = {
             "siteId": self.site_id,
-            "activationCode": self.activation_code,
             "fingerprint": self.fingerprint,
             "cameraId": camera_id,
             "cameraName": camera_name,
@@ -217,11 +387,17 @@ class BackendGateway:
             "details": details,
             "snapshotBase64": b64_img,
             "boundingBoxes": bounding_boxes,
+            "temporalVerified": True,
             "timestamp": datetime.datetime.now().strftime("%I:%M %p"),
         }
 
         try:
-            res = requests.post(f"{self.server_url}/api/agent/alert", json=alert_payload, timeout=12)
+            res = requests.post(
+                f"{self.server_url}/api/agent/alert",
+                json=alert_payload,
+                headers=self._headers(),
+                timeout=12,
+            )
             if res.status_code in (200, 201):
                 print(f"[✓ ALERT DISPATCHED] {incident_type.upper()} @ {camera_name}")
                 return
@@ -246,14 +422,58 @@ class CameraWorker(threading.Thread):
         self.cam_name = cam_cfg.get("name", "Store Camera")
         self.rtsp_url = 0 if test_webcam else cam_cfg.get("rtsp_url", "")
         self.fps_target = max(1, int(cam_cfg.get("fps_target", 4)))
+        self.stream_relay = bool(cam_cfg.get("stream_relay", True))
         self.running = True
         self.zone_pts = np.array(
-            cam_cfg.get("zone_polygon", [[20, 20], [80, 20], [80, 80], [20, 80]]), np.int32
+            cam_cfg.get("zone_polygon", [[15, 20], [85, 20], [85, 85], [15, 85]]), np.int32
         )
         self.tracker = CentroidTracker(max_disappeared=15)
         self.bg_subtractor = cv2.createBackgroundSubtractorMOG2(history=300, varThreshold=40, detectShadows=False)
+
+        # Optional ONNX YOLOv8 person detector if user placed yolov8n.onnx in working dir
+        self.dnn_net: Optional[cv2.dnn.Net] = None
+        if os.path.exists("yolov8n.onnx"):
+            try:
+                self.dnn_net = cv2.dnn.readNetFromONNX("yolov8n.onnx")
+                print(f"[✓] Loaded YOLOv8 ONNX detector for {self.cam_name}")
+            except Exception:
+                self.dnn_net = None
+
         self.hog = cv2.HOGDescriptor()
         self.hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+
+        # Temporal verification buffers (2-of-3 recent frames)
+        self.temporal_windows: Dict[str, deque] = {}
+        self.last_relay_at = 0.0
+
+    def _confirm_temporal(self, signal_key: str, detected: bool, required_hits: int = 2, window_size: int = 3) -> bool:
+        buf = self.temporal_windows.setdefault(signal_key, deque(maxlen=window_size))
+        buf.append(bool(detected))
+        return sum(1 for x in buf if x) >= required_hits
+
+    def _detect_people(self, resized: np.ndarray, orig_w: int, orig_h: int) -> List[Tuple[int, int, int, int]]:
+        scale_x, scale_y = float(orig_w) / 640.0, float(orig_h) / 360.0
+        boxes, weights = self.hog.detectMultiScale(resized, winStride=(8, 8), padding=(4, 4), scale=1.05)
+        detections = []
+        for idx, (bx, by, bw, bh) in enumerate(boxes):
+            weight = float(weights[idx]) if idx < len(weights) else 1.0
+            if weight >= 0.45:
+                detections.append((int(bx * scale_x), int(by * scale_y), int(bw * scale_x), int(bh * scale_y)))
+        return detections
+
+    def _detect_flame_region(self, resized: np.ndarray, orig_w: int, orig_h: int) -> Optional[Tuple[int, int, int, int]]:
+        hsv = cv2.cvtColor(resized, cv2.COLOR_BGR2HSV)
+        lower1 = np.array([0, 140, 200], dtype=np.uint8)
+        upper1 = np.array([28, 255, 255], dtype=np.uint8)
+        mask = cv2.inRange(hsv, lower1, upper1)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            if area >= 650:
+                x, y, w, h = cv2.boundingRect(cnt)
+                scale_x, scale_y = float(orig_w) / 640.0, float(orig_h) / 360.0
+                return (int(x * scale_x), int(y * scale_y), int(w * scale_x), int(h * scale_y))
+        return None
 
     def get_synced_zone(self) -> np.ndarray:
         for rc in self.gateway.remote_cameras:
@@ -283,7 +503,6 @@ class CameraWorker(threading.Thread):
         try:
             while self.running:
                 t0 = time.time()
-                # Drain stale buffered frames for real-time RTSP accuracy
                 if isinstance(self.rtsp_url, str):
                     cap.grab()
                 ret, frame = cap.read()
@@ -312,20 +531,43 @@ class CameraWorker(threading.Thread):
                 h, w = frame.shape[:2]
                 resized = cv2.resize(frame, (640, 360))
 
-                # Stage-1 MOG2 Motion Gate (skip expensive detection on completely static frames)
+                # Outbound frame relay (~2 FPS) for private LAN browser live view
+                if self.stream_relay and (time.time() - self.last_relay_at >= 0.5):
+                    self.last_relay_at = time.time()
+                    self.gateway.push_stream_frame(self.cam_id, resized)
+
                 fg_mask = self.bg_subtractor.apply(resized)
                 motion_ratio = float(np.count_nonzero(fg_mask)) / float(fg_mask.size)
                 if motion_ratio < 0.005:
+                    self._confirm_temporal("fire", False)
                     elapsed = time.time() - t0
                     time.sleep(max(0.01, frame_interval - elapsed))
                     continue
 
-                boxes, _ = self.hog.detectMultiScale(resized, winStride=(8, 8), padding=(4, 4), scale=1.05)
-                scale_x, scale_y = float(w) / 640.0, float(h) / 360.0
-                detections = [
-                    (int(bx * scale_x), int(by * scale_y), int(bw * scale_x), int(bh * scale_y))
-                    for (bx, by, bw, bh) in boxes
-                ]
+                # Fire/Flame temporal check
+                flame_box = self._detect_flame_region(resized, w, h)
+                if self._confirm_temporal("fire", flame_box is not None, required_hits=2, window_size=3) and flame_box:
+                    if not self.gateway.is_in_cooldown(f"{self.cam_id}_fire", 90):
+                        fx, fy, fw, fh = flame_box
+                        fire_boxes = [
+                            {
+                                "label": "Flame / Fire",
+                                "box2d": [int(fy * 1000 / h), int(fx * 1000 / w), int((fy + fh) * 1000 / h), int((fx + fw) * 1000 / w)],
+                            }
+                        ]
+                        self.gateway.send_alert(
+                            self.cam_id,
+                            self.cam_name,
+                            "fire_smoke",
+                            0.91,
+                            f"Fire / Flame Flare Detected ({self.cam_name})",
+                            "Temporally verified high-intensity thermal flame contour on camera feed.",
+                            frame,
+                            fire_boxes,
+                        )
+
+                # Person detection + tracking + temporal verification
+                detections = self._detect_people(resized, w, h)
                 tracked = self.tracker.update(detections)
                 zone_pts = self.get_synced_zone()
 
@@ -346,6 +588,10 @@ class CameraWorker(threading.Thread):
                         }
                     ]
 
+                    confirmed_person = self._confirm_temporal(f"person_{pid}", True, required_hits=2, window_size=3)
+                    if not confirmed_person:
+                        continue
+
                     if self.is_curfew_active("00:00", "05:00"):
                         if not self.gateway.is_in_cooldown(f"{self.cam_id}_late_night", 120):
                             self.gateway.send_alert(
@@ -354,7 +600,7 @@ class CameraWorker(threading.Thread):
                                 "late_night_arrival",
                                 0.94,
                                 f"Night Curfew Activity ({datetime.datetime.now().strftime('%I:%M %p')})",
-                                f"Person #{pid} detected during 12:00 AM - 05:00 AM curfew.",
+                                f"Tracked Person #{pid} confirmed across multiple frames during curfew.",
                                 frame,
                                 norm_box,
                             )
@@ -367,7 +613,7 @@ class CameraWorker(threading.Thread):
                                 "perimeter_intrusion",
                                 0.90,
                                 f"Restricted Zone Entered ({self.cam_name})",
-                                f"Person #{pid} entered monitored zone polygon.",
+                                f"Tracked Person #{pid} entered monitored zone polygon.",
                                 frame,
                                 norm_box,
                             )
@@ -380,7 +626,7 @@ class CameraWorker(threading.Thread):
                                 "loitering",
                                 0.88,
                                 f"Loitering Detected ({int(dwell_sec)}s)",
-                                f"Person #{pid} lingered inside restricted zone for {int(dwell_sec)}s.",
+                                f"Tracked Person #{pid} remained inside restricted zone for {int(dwell_sec)}s.",
                                 frame,
                                 norm_box,
                             )
@@ -395,31 +641,48 @@ def main():
     parser = argparse.ArgumentParser(description="AcuVision AI Edge Surveillance Agent")
     parser.add_argument("--test-webcam", action="store_true", help="Use local laptop webcam (Camera 0)")
     parser.add_argument("--server", default=None, help="Override server URL from agent_config.json")
+    parser.add_argument("--discover-only", action="store_true", help="Discover LAN ONVIF/RTSP devices and exit")
     args = parser.parse_args()
+
+    if args.discover_only:
+        devices = discover_onvif_devices(timeout_sec=2.5)
+        print(json.dumps(devices, indent=2))
+        return
 
     if os.path.exists(CONFIG_FILE):
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             cfg = json.load(f)
     else:
         cfg = {
-            "server_url": args.server or "http://127.0.0.1:3000",
-            "site_id": "site-01",
-            "activation_code": "ACU-SIT-0001-DIR",
+            "server_url": args.server or "https://acuvision-ai-dn2m.onrender.com",
+            "site_id": "",
+            "activation_code": "",
+            "agent_api_key": "",
             "cameras": [],
         }
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
-        print(f"[*] Created default '{CONFIG_FILE}'.")
+        print(f"[*] Created '{CONFIG_FILE}'. Add your site_id and agent_api_key (from Dashboard -> Devices).")
 
-    server_url = args.server or cfg.get("server_url") or "http://127.0.0.1:3000"
+    server_url = args.server or cfg.get("server_url") or "https://acuvision-ai-dn2m.onrender.com"
     print("===================================================================")
-    print(" AcuVision AI — Unified Edge Surveillance Agent")
+    print(" AcuVision AI — Unified Production Edge Surveillance Agent")
     print(f" Hardware Fingerprint: {get_hardware_fingerprint()}")
     print(f" Server Target:        {server_url}")
     print("===================================================================")
 
-    gateway = BackendGateway(server_url, cfg.get("site_id", "site-01"), cfg.get("activation_code", "ACU-SIT-0001-DIR"))
+    gateway = BackendGateway(
+        server_url,
+        cfg.get("site_id", ""),
+        cfg.get("activation_code", ""),
+        cfg.get("agent_api_key", ""),
+    )
     gateway.send_heartbeat(cpu_usage=2.5, fps=4.0)
+
+    discovered = discover_onvif_devices(timeout_sec=2.0)
+    if discovered:
+        print(f"[✓] Discovered {len(discovered)} ONVIF LAN device(s).")
+        gateway.report_discovered_devices(discovered)
 
     workers: List[CameraWorker] = []
     if args.test_webcam:

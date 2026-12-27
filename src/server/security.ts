@@ -2,11 +2,39 @@ import crypto from 'crypto';
 import net from 'net';
 import { UserRole } from '../types/index.ts';
 
-const AUTH_SECRET = process.env.AUTH_SECRET || process.env.VAULT_SECRET_KEY || crypto.randomBytes(32).toString('hex');
+const isProduction = process.env.NODE_ENV === 'production';
+const DEV_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
 const TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
-if (process.env.NODE_ENV === 'production' && !process.env.AUTH_SECRET) {
-  console.warn('[Security] WARNING: AUTH_SECRET is not set; sessions will reset on restart.');
+function getAuthSecret(): string {
+  const configured = (process.env.AUTH_SECRET || '').trim();
+  if (configured) return configured;
+  if (isProduction) {
+    throw new Error('[Security] AUTH_SECRET environment variable is required in production.');
+  }
+  return (process.env.VAULT_SECRET_KEY || '').trim() || DEV_FALLBACK_SECRET;
+}
+
+function getVaultKeyBuffer(): Buffer {
+  const secret = (process.env.VAULT_SECRET_KEY || process.env.AUTH_SECRET || '').trim();
+  if (!secret) {
+    if (isProduction) {
+      throw new Error('[Security] VAULT_SECRET_KEY (or AUTH_SECRET) environment variable is required in production.');
+    }
+    return crypto.createHash('sha256').update(DEV_FALLBACK_SECRET).digest();
+  }
+  return crypto.createHash('sha256').update(secret).digest();
+}
+
+export function assertSecuritySecretsConfigured(): void {
+  if (isProduction) {
+    if (!process.env.AUTH_SECRET?.trim()) {
+      throw new Error('AUTH_SECRET is missing in production environment.');
+    }
+    if (!process.env.VAULT_SECRET_KEY?.trim()) {
+      console.warn('[Security] VAULT_SECRET_KEY is not set explicitly; deriving vault key from AUTH_SECRET.');
+    }
+  }
 }
 
 export interface SessionPayload {
@@ -20,6 +48,69 @@ export interface SessionPayload {
 }
 
 /**
+ * Encrypts sensitive strings (NVR passwords, Telegram bot tokens, RTSP credentials)
+ * using AES-256-GCM with a random 96-bit IV per value.
+ */
+export function encryptSecret(plaintext: string): string {
+  if (!plaintext) return '';
+  if (plaintext.startsWith('v1:')) return plaintext;
+  const key = getVaultKeyBuffer();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v1:${iv.toString('base64url')}:${tag.toString('base64url')}:${encrypted.toString('base64url')}`;
+}
+
+/**
+ * Decrypts AES-256-GCM ciphertext (`v1:...`). Passes through legacy unencrypted strings gracefully during migration.
+ */
+export function decryptSecret(stored: string): string {
+  if (!stored) return '';
+  if (!stored.startsWith('v1:')) return stored;
+  try {
+    const [, ivB64, tagB64, cipherB64] = stored.split(':');
+    if (!ivB64 || !tagB64 || !cipherB64) return '';
+    const key = getVaultKeyBuffer();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivB64, 'base64url'));
+    decipher.setAuthTag(Buffer.from(tagB64, 'base64url'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(cipherB64, 'base64url')),
+      decipher.final(),
+    ]);
+    return decrypted.toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+export function encryptRtspUrlIfNeeded(rtspUrl: string): string {
+  if (!rtspUrl) return '';
+  if (rtspUrl.startsWith('encrtsp:')) return rtspUrl;
+  return `encrtsp:${encryptSecret(rtspUrl)}`;
+}
+
+export function decryptRtspUrlIfNeeded(stored: string): string {
+  if (!stored) return '';
+  if (stored.startsWith('encrtsp:')) {
+    return decryptSecret(stored.slice('encrtsp:'.length));
+  }
+  return stored;
+}
+
+/**
+ * Generates an unpredictable Edge Agent API key and its SHA-256 hash for DB storage.
+ */
+export function generateAgentApiKey(): { rawKey: string; keyHash: string } {
+  const rawKey = `acu_live_${crypto.randomBytes(24).toString('hex')}`;
+  return { rawKey, keyHash: hashAgentApiKey(rawKey) };
+}
+
+export function hashAgentApiKey(rawKey: string): string {
+  return crypto.createHash('sha256').update(rawKey.trim()).digest('hex');
+}
+
+/**
  * Hashes a plaintext password with a per-user random salt using scrypt.
  */
 export function hashPassword(password: string): string {
@@ -29,20 +120,15 @@ export function hashPassword(password: string): string {
 }
 
 /**
- * Verifies a password against a stored scrypt hash or legacy plaintext string in constant time.
+ * Verifies a password strictly against a stored scrypt salted hash in constant time.
  */
 export function verifyPassword(password: string, stored: string): boolean {
-  if (!password || !stored) return false;
-  if (stored.startsWith('scrypt$')) {
-    const [, salt, hashHex] = stored.split('$');
-    if (!salt || !hashHex) return false;
-    const derived = crypto.scryptSync(password, salt, 64);
-    const expected = Buffer.from(hashHex, 'hex');
-    return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
-  }
-  const a = Buffer.from(password);
-  const b = Buffer.from(stored);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  if (!password || !stored || !stored.startsWith('scrypt$')) return false;
+  const [, salt, hashHex] = stored.split('$');
+  if (!salt || !hashHex) return false;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const expected = Buffer.from(hashHex, 'hex');
+  return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
 }
 
 /**
@@ -66,7 +152,7 @@ export function signSessionToken(user: {
     exp: now + TOKEN_TTL_MS,
   };
   const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(body).digest('base64url');
+  const sig = crypto.createHmac('sha256', getAuthSecret()).update(body).digest('base64url');
   return `${body}.${sig}`;
 }
 
@@ -78,7 +164,7 @@ export function verifySessionToken(token: string): SessionPayload | null {
     const parts = token.split('.');
     if (parts.length !== 2) return null;
     const [body, sig] = parts;
-    const expectedSig = crypto.createHmac('sha256', AUTH_SECRET).update(body).digest('base64url');
+    const expectedSig = crypto.createHmac('sha256', getAuthSecret()).update(body).digest('base64url');
     const sigBuf = Buffer.from(sig);
     const expectedBuf = Buffer.from(expectedSig);
     if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
@@ -99,7 +185,8 @@ export function verifySessionToken(token: string): SessionPayload | null {
  */
 export function maskRtspUrl(rtspUrl: string): string {
   if (!rtspUrl) return '';
-  return rtspUrl.replace(/^(rtsps?:\/\/)([^:@/]+):([^@/]+)@/i, '$1$2:••••••@');
+  const plain = decryptRtspUrlIfNeeded(rtspUrl);
+  return plain.replace(/^(rtsps?:\/\/)([^:@/]+):([^@/]+)@/i, '$1$2:••••••@');
 }
 
 /**

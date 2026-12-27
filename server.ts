@@ -17,8 +17,11 @@ import {
 } from './src/server/cloudDirectStreamer.ts';
 import { cloudAnomalyEngine } from './src/server/cloudAnomalyEngine.ts';
 import { connectorService } from './src/server/connectorService.ts';
+import { streamRelayHub } from './src/server/streamRelayHub.ts';
+import { getIncidentDetectorMetrics } from './src/server/incidentDetector.ts';
 import { notificationDispatcher } from './src/server/notifications.ts';
 import {
+  assertSecuritySecretsConfigured,
   assertValidRtspUrl,
   isPrivateOrReservedHost,
   maskRtspUrl,
@@ -28,6 +31,7 @@ import {
 } from './src/server/security.ts';
 
 dotenv.config();
+assertSecuritySecretsConfigured();
 
 interface AuthenticatedRequest extends Request {
   authUser?: {
@@ -36,6 +40,15 @@ interface AuthenticatedRequest extends Request {
     name: string;
     role: UserRole;
     siteId?: string;
+  };
+}
+
+interface AgentAuthenticatedRequest extends Request {
+  agentAuth?: {
+    siteId: string;
+    keyId: string;
+    fingerprint: string;
+    siteName: string;
   };
 }
 
@@ -57,6 +70,11 @@ const allowedOrigins = new Set(
 );
 
 app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=()');
+
   const origin = req.headers.origin;
   if (origin) {
     const normalized = origin.replace(/\/+$/, '');
@@ -65,7 +83,10 @@ app.use((req, res, next) => {
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Requested-With, X-Agent-Key, X-Agent-Fingerprint'
+      );
     }
   }
   if (req.method === 'OPTIONS') {
@@ -73,6 +94,29 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+function createRateLimiter(maxRequests: number, windowMs: number) {
+  const buckets = new Map<string, number[]>();
+  return (req: Request, res: Response, next: NextFunction) => {
+    const key = `${req.ip || 'unknown'}:${req.path}`;
+    const now = Date.now();
+    const recent = (buckets.get(key) || []).filter((t) => now - t < windowMs);
+    if (recent.length >= maxRequests) {
+      return res.status(429).json({ error: 'Too many requests. Please slow down and try again shortly.' });
+    }
+    recent.push(now);
+    buckets.set(key, recent);
+    if (buckets.size > 2000) {
+      const oldest = buckets.keys().next().value;
+      if (oldest) buckets.delete(oldest);
+    }
+    next();
+  };
+}
+
+const authRateLimiter = createRateLimiter(20, 15 * 60 * 1000);
+const aiRateLimiter = createRateLimiter(30, 60 * 1000);
+const agentRateLimiter = createRateLimiter(240, 60 * 1000);
 
 app.use(express.json({ limit: '8mb' }));
 app.use(express.urlencoded({ extended: true, limit: '8mb' }));
@@ -133,7 +177,51 @@ function resolveScopedSiteId(req: AuthenticatedRequest, requestedSiteId?: string
   if (req.authUser.role === 'super_admin') {
     return requestedSiteId || undefined;
   }
-  return req.authUser.siteId || 'site-01';
+  return req.authUser.siteId;
+}
+
+async function resolveRequiredSiteId(
+  req: AuthenticatedRequest,
+  res: Response,
+  requestedSiteId?: string
+): Promise<string | null> {
+  const scoped = resolveScopedSiteId(req, requestedSiteId);
+  if (scoped) return scoped;
+  if (req.authUser?.role === 'super_admin') {
+    const sites = await store.getSites();
+    if (sites[0]?.id) return sites[0].id;
+  }
+  res.status(403).json({ error: 'Tenant site association missing for this account' });
+  return null;
+}
+
+async function authenticateAgent(req: AgentAuthenticatedRequest, res: Response, next: NextFunction) {
+  const rawKey =
+    (typeof req.headers['x-agent-key'] === 'string' ? req.headers['x-agent-key'] : '') ||
+    (req.headers.authorization?.startsWith('Bearer acu_') ? req.headers.authorization.slice(7).trim() : '');
+  const fingerprint =
+    (typeof req.headers['x-agent-fingerprint'] === 'string' ? req.headers['x-agent-fingerprint'] : '') ||
+    String(req.body?.fingerprint || '');
+
+  if (!rawKey) {
+    return res.status(401).json({ error: 'Missing X-Agent-Key header. Enroll via /api/agent/enroll first.' });
+  }
+
+  try {
+    const check = await store.verifyAgentApiKey(rawKey, fingerprint);
+    if (!check.valid || !check.siteId || !check.keyId) {
+      return res.status(403).json({ error: check.error || 'Unauthorized edge agent key' });
+    }
+    req.agentAuth = {
+      siteId: check.siteId,
+      keyId: check.keyId,
+      fingerprint,
+      siteName: check.site?.name || 'Monitored Facility',
+    };
+    next();
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Agent authentication error' });
+  }
 }
 
 function sanitizeCameraForClient(cam: Camera): Camera {
@@ -208,7 +296,7 @@ app.get('/api/ready', async (_req: Request, res: Response) => {
 // ==========================================
 // 1. AUTHENTICATION & SESSION MANAGEMENT
 // ==========================================
-app.post('/api/auth/login', async (req: Request, res: Response) => {
+app.post('/api/auth/login', authRateLimiter, async (req: Request, res: Response) => {
   const { email, password } = req.body || {};
   if (!email || !password || typeof password !== 'string') {
     return res.status(400).json({ error: 'Email and password are required' });
@@ -247,7 +335,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/auth/register', async (req: Request, res: Response) => {
+app.post('/api/auth/register', authRateLimiter, async (req: Request, res: Response) => {
   const { email, password, name } = req.body || {};
   if (!email || !password || typeof password !== 'string' || password.length < 8) {
     return res.status(400).json({ error: 'Valid email and password (min 8 chars) are required' });
@@ -288,7 +376,8 @@ app.get('/api/alerts', requireAuth, async (req: AuthenticatedRequest, res: Respo
 
 app.post('/api/alerts', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
   const body = req.body || {};
-  const siteId = resolveScopedSiteId(req, body.siteId) || 'site-01';
+  const siteId = await resolveRequiredSiteId(req, res, body.siteId);
+  if (!siteId) return; // checked
   const alertId = typeof body.id === 'string' && body.id ? body.id : `alt-${Date.now()}`;
 
   const alertData: Alert = {
@@ -403,7 +492,8 @@ app.get('/api/cameras', requireAuth, async (req: AuthenticatedRequest, res: Resp
 
 app.post('/api/cameras', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
   const body = req.body || {};
-  const siteId = resolveScopedSiteId(req, body.siteId) || 'site-01';
+  const siteId = await resolveRequiredSiteId(req, res, body.siteId);
+  if (!siteId) return; // checked
   let validatedRtsp = '';
   if (body.rtspUrl) {
     try {
@@ -605,19 +695,44 @@ app.put('/api/cameras/:id/zone', requireAuth, requireRole('super_admin', 'instal
   }
 });
 
-// Snapshots static serving (authenticated via header or query token)
-app.use('/api/snapshots', requireAuth, express.static(path.join(DATA_DIR, 'snapshots')));
+// Tenant-scoped disk snapshots serving (prevents cross-tenant filename reads)
+app.get('/api/snapshots/:fileName', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const fileName = path.basename(req.params.fileName || '');
+  if (!fileName || fileName.includes('..')) {
+    return res.status(400).json({ error: 'Invalid snapshot path' });
+  }
+  if (req.authUser!.role !== 'super_admin') {
+    const expectedPrefix = `snap_${(req.authUser!.siteId || '').replace(/[^a-zA-Z0-9_-]/g, '')}__`;
+    if (!expectedPrefix || !fileName.startsWith(expectedPrefix)) {
+      return res.status(403).json({ error: 'Forbidden snapshot access' });
+    }
+  }
+  const fullPath = path.join(DATA_DIR, 'snapshots', fileName);
+  if (!fs.existsSync(fullPath)) {
+    return res.status(404).json({ error: 'Snapshot not found' });
+  }
+  res.sendFile(fullPath);
+});
 
 const handleLiveStream = async (req: AuthenticatedRequest, res: Response) => {
   const siteId = resolveScopedSiteId(req);
   const camera = (await store.getCameras(siteId)).find((c) => c.id === req.params.id);
   if (!camera) return res.status(404).send('Camera not found');
 
-  if (camera.rtspUrl && !camera.rtspUrl.includes('••••••')) {
-    streamRtspMjpeg(camera.rtspUrl, req, res, camera.name, false);
-  } else {
-    streamRtspMjpeg('testsrc=size=640x360:rate=4', req, res, camera.name, true);
+  // 1. Prefer live Edge-Agent-relayed stream for private LAN cameras (zero inbound ports)
+  if (streamRelayHub.streamRelayedMjpeg(camera.siteId, camera.id, req, res)) {
+    return;
   }
+
+  // 2. Fallback to Cloud Direct RTSP transcode for public IP/DDNS cameras
+  if (camera.rtspUrl && !camera.rtspUrl.includes('••••••') && !isPrivateOrReservedHost(camera.ipAddress)) {
+    streamRtspMjpeg(camera.rtspUrl, req, res, camera.name, false);
+    return;
+  }
+
+  return res.status(503).json({
+    error: 'Camera stream is offline. Start the on-site Edge Agent to relay private LAN cameras, or configure public RTSP.',
+  });
 };
 
 app.get('/api/cameras/:id/live-stream', requireAuth, handleLiveStream);
@@ -627,6 +742,12 @@ app.get('/api/cameras/:id/snapshot', requireAuth, async (req: AuthenticatedReque
   const siteId = resolveScopedSiteId(req);
   const camera = (await store.getCameras(siteId)).find((c) => c.id === req.params.id);
   if (!camera) return res.status(404).json({ error: 'Camera not found' });
+
+  const relayed = streamRelayHub.getLatestFrame(camera.siteId, camera.id, 20000);
+  if (relayed) {
+    res.setHeader('Content-Type', 'image/jpeg');
+    return res.send(relayed);
+  }
 
   if (camera.rtspUrl && !camera.rtspUrl.includes('••••••')) {
     const snap = await captureRtspSnapshot(camera.rtspUrl, 5000);
@@ -647,7 +768,8 @@ app.get('/api/cameras/:id/snapshot', requireAuth, async (req: AuthenticatedReque
 
 app.post('/api/cameras/cloud-direct-setup', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
   const { brand = 'hikvision', publicIp, port = 554, username = 'admin', password, channel = 1, name, location } = req.body || {};
-  const siteId = resolveScopedSiteId(req, req.body?.siteId) || 'site-01';
+  const siteId = await resolveRequiredSiteId(req, res, req.body?.siteId);
+  if (!siteId) return; // checked
 
   if (!publicIp || !password) {
     return res.status(400).json({ success: false, error: 'Public IP / DDNS and DVR password are required.' });
@@ -707,9 +829,26 @@ app.get('/api/connector/status', requireAuth, (_req: Request, res: Response) => 
   res.json(connectorService.getConnectorStatus());
 });
 
-app.post('/api/connector/test-nvr', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: Request, res: Response) => {
+app.get('/api/connector/discovered', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = await resolveRequiredSiteId(req, res, req.query.siteId as string | undefined);
+  if (!siteId) return;
+  res.json({ devices: streamRelayHub.getDiscoveredDevices(siteId) });
+});
+
+app.get('/api/connector/nvrs', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req, req.query.siteId as string | undefined);
+  res.json(await store.getNvrs(siteId));
+});
+
+app.post('/api/connector/test-nvr', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const result = await connectorService.testAndDiscoverNvr(req.body);
+    const siteId = await resolveRequiredSiteId(req, res, req.body?.siteId);
+  if (!siteId) return; // checked
+    const result = await connectorService.testAndDiscoverNvr({
+      ...req.body,
+      siteId,
+      customerName: req.authUser!.email,
+    });
     res.json(result);
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message || 'Failed to connect to NVR.' });
@@ -718,8 +857,13 @@ app.post('/api/connector/test-nvr', requireAuth, requireRole('super_admin', 'ins
 
 app.post('/api/connector/provision-cameras', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const siteId = resolveScopedSiteId(req, req.body?.siteId) || 'site-01';
-    const result = await connectorService.provisionSelectedCameras({ ...req.body, siteId });
+    const siteId = await resolveRequiredSiteId(req, res, req.body?.siteId);
+  if (!siteId) return; // checked
+    const result = await connectorService.provisionSelectedCameras({
+      ...req.body,
+      siteId,
+      authorizedBy: req.authUser!.email,
+    });
     res.json(result);
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message || 'Failed to provision cameras.' });
@@ -745,21 +889,62 @@ app.put('/api/rules/:id', requireAuth, requireRole('super_admin', 'customer'), a
 });
 
 // ==========================================
-// 5. EDGE AGENT INGESTION & HEARTBEAT (Strictly Authenticated)
+// 5. EDGE AGENT INGESTION, ENROLLMENT, KEYS & STREAM RELAY
 // ==========================================
-app.post('/api/agent/heartbeat', async (req: Request, res: Response) => {
-  const { siteId, activationCode, fingerprint, cpuUsage, fps } = req.body || {};
+app.get('/api/agent/keys', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = await resolveRequiredSiteId(req, res, req.query.siteId as string | undefined);
+  if (!siteId) return; // checked
+  res.json(await store.listAgentApiKeys(siteId));
+});
+
+app.post('/api/agent/keys', requireAuth, requireRole('super_admin', 'installer', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = await resolveRequiredSiteId(req, res, req.body?.siteId);
+  if (!siteId) return; // checked
+  const fingerprint = typeof req.body?.deviceFingerprint === 'string' ? req.body.deviceFingerprint.trim() : '';
+  const created = await store.createAgentApiKey(siteId, fingerprint);
+  await store.createAuditLog(
+    {
+      id: `log-${Date.now()}`,
+      timestamp: new Date().toLocaleString(),
+      actorEmail: req.authUser!.email,
+      actorRole: req.authUser!.role,
+      action: 'AGENT_API_KEY_CREATED',
+      target: created.id,
+      details: `Issued new hashed Edge Agent API key for site ${siteId}`,
+      ipAddress: req.ip || '127.0.0.1',
+    },
+    siteId
+  );
+  res.status(201).json(created);
+});
+
+app.delete('/api/agent/keys/:id', requireAuth, requireRole('super_admin', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req);
+  res.json({ success: await store.revokeAgentApiKey(req.params.id, siteId) });
+});
+
+app.post('/api/agent/enroll', agentRateLimiter, async (req: Request, res: Response) => {
+  const { activationCode, fingerprint } = req.body || {};
   if (!activationCode || !fingerprint) {
-    return res.status(403).json({ error: 'activationCode and hardware fingerprint are required' });
+    return res.status(400).json({ error: 'activationCode and hardware fingerprint are required' });
   }
-
   const verify = await store.verifyActivationCode(String(activationCode), String(fingerprint));
-  if (!verify.valid) {
-    return res.status(403).json({ error: verify.error || 'Unauthorized edge agent' });
+  if (!verify.valid || !verify.site) {
+    return res.status(403).json({ error: verify.error || 'Unauthorized enrollment attempt' });
   }
+  const issued = await store.createAgentApiKey(verify.site.id, String(fingerprint));
+  res.status(201).json({
+    siteId: verify.site.id,
+    siteName: verify.site.name,
+    agentApiKey: issued.rawKey,
+    keyId: issued.id,
+  });
+});
 
-  const targetSiteId = verify.site?.id || siteId || 'site-01';
-  await store.recordAgentHeartbeat(targetSiteId, String(fingerprint), Number(cpuUsage || 0), Number(fps || 4));
+app.post('/api/agent/heartbeat', agentRateLimiter, authenticateAgent, async (req: AgentAuthenticatedRequest, res: Response) => {
+  const { cpuUsage, fps } = req.body || {};
+  const targetSiteId = req.agentAuth!.siteId;
+  await store.recordAgentHeartbeat(targetSiteId, req.agentAuth!.fingerprint, Number(cpuUsage || 0), Number(fps || 4));
 
   const rules = (await store.getRules(targetSiteId)).filter((r) => r.enabled);
   const cameras = (await store.getCameras(targetSiteId)).map(sanitizeCameraForClient);
@@ -774,18 +959,25 @@ app.post('/api/agent/heartbeat', async (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/agent/alert', async (req: Request, res: Response) => {
-  const { siteId, activationCode, fingerprint, cameraId, cameraName, incidentType, confidence, snapshotBase64, boundingBoxes, summary, details } = req.body || {};
-  if (!activationCode || !fingerprint) {
-    return res.status(403).json({ error: 'activationCode and hardware fingerprint are required' });
-  }
+app.post('/api/agent/discovered-devices', agentRateLimiter, authenticateAgent, (req: AgentAuthenticatedRequest, res: Response) => {
+  const devices = Array.isArray(req.body?.devices) ? req.body.devices : [];
+  streamRelayHub.setDiscoveredDevices(req.agentAuth!.siteId, devices);
+  res.json({ success: true, count: devices.length });
+});
 
-  const verify = await store.verifyActivationCode(String(activationCode), String(fingerprint));
-  if (!verify.valid) {
-    return res.status(403).json({ error: verify.error || 'Unauthorized edge agent' });
+app.post('/api/agent/stream-frame', agentRateLimiter, authenticateAgent, (req: AgentAuthenticatedRequest, res: Response) => {
+  const { cameraId, frameBase64 } = req.body || {};
+  if (!cameraId || typeof frameBase64 !== 'string' || frameBase64.length < 100) {
+    return res.status(400).json({ error: 'cameraId and valid frameBase64 are required' });
   }
+  const cleanB64 = frameBase64.replace(/^data:image\/\w+;base64,/i, '');
+  streamRelayHub.pushFrame(req.agentAuth!.siteId, String(cameraId), Buffer.from(cleanB64, 'base64'));
+  res.json({ success: true });
+});
 
-  const targetSiteId = verify.site?.id || siteId || 'site-01';
+app.post('/api/agent/alert', agentRateLimiter, authenticateAgent, async (req: AgentAuthenticatedRequest, res: Response) => {
+  const { cameraId, cameraName, incidentType, confidence, snapshotBase64, boundingBoxes, summary, details, temporalVerified } = req.body || {};
+  const targetSiteId = req.agentAuth!.siteId;
   const cams = await store.getCameras(targetSiteId);
   const cam = cams.find((c) => c.id === cameraId);
 
@@ -803,7 +995,7 @@ app.post('/api/agent/alert', async (req: Request, res: Response) => {
     cameraName: cam?.name || String(cameraName || 'Edge Camera'),
     cameraBrand: cam?.brand || 'hikvision',
     siteId: targetSiteId,
-    siteName: verify.site?.name || 'Monitored Facility',
+    siteName: req.agentAuth!.siteName,
     timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     incidentType: incidentType || 'late_night_arrival',
     severity: incidentType === 'weapon' || incidentType === 'fighting' || incidentType === 'fire_smoke' ? 'critical' : 'high',
@@ -816,18 +1008,26 @@ app.post('/api/agent/alert', async (req: Request, res: Response) => {
     boundingBoxes: Array.isArray(boundingBoxes) ? boundingBoxes : [],
   };
 
-  const created = await store.createAlert(alert, snapBuffer);
+  const created = await store.createAlert(alert, snapBuffer, {
+    modelUsed: 'edge-cv-temporal',
+    temporalVerified: temporalVerified !== false,
+  });
   void dispatchRealtimeNotifications(created, snapBuffer);
   res.status(201).json({ success: true, alert: created });
 });
 
 // ==========================================
-// 6. AI VISION DETECTOR (GEMINI)
+// 6. AI VISION DETECTOR & MEASURED ACCURACY METRICS
 // ==========================================
-app.post('/api/detect-incident', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const { image, incidentHint, frameTimestamps } = req.body || {};
+app.post('/api/detect-incident', aiRateLimiter, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const { image, incidentHint, frameTimestamps, cameraId } = req.body || {};
   try {
-    const result = await analyzeSecurityFrame(image || '', incidentHint, frameTimestamps);
+    const result = await analyzeSecurityFrame(
+      image || '',
+      incidentHint,
+      frameTimestamps,
+      typeof cameraId === 'string' && cameraId ? cameraId : req.authUser!.siteId || 'cam-live'
+    );
     res.setHeader('Content-Type', 'application/json');
     res.json(result);
   } catch (err: any) {
@@ -843,6 +1043,13 @@ app.post('/api/detect-incident', requireAuth, async (req: AuthenticatedRequest, 
       suggestedAction: 'Edge motion monitoring continues.',
     });
   }
+});
+
+app.get('/api/metrics/accuracy', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const siteId = resolveScopedSiteId(req, req.query.siteId as string | undefined);
+  const siteMetrics = await store.getMeasuredAccuracyMetrics(siteId);
+  const engineMetrics = getIncidentDetectorMetrics();
+  res.json({ ...siteMetrics, engine: engineMetrics });
 });
 
 // ==========================================
@@ -932,7 +1139,8 @@ app.get('/api/audit-logs', requireAuth, requireRole('super_admin', 'customer'), 
 });
 
 app.get('/api/notifications', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const siteId = resolveScopedSiteId(req) || 'site-01';
+  const siteId = await resolveRequiredSiteId(req, res, req.query.siteId as string | undefined);
+  if (!siteId) return; // checked
   const settings = await store.getNotifications(siteId);
   res.json({
     ...settings,
@@ -941,7 +1149,8 @@ app.get('/api/notifications', requireAuth, async (req: AuthenticatedRequest, res
 });
 
 app.put('/api/notifications', requireAuth, requireRole('super_admin', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
-  const siteId = resolveScopedSiteId(req) || 'site-01';
+  const siteId = await resolveRequiredSiteId(req, res, req.body?.siteId);
+  if (!siteId) return; // checked
   const updates = { ...(req.body || {}) };
   if (typeof updates.telegramBotToken === 'string' && updates.telegramBotToken.startsWith('••••')) {
     delete updates.telegramBotToken;
@@ -954,7 +1163,8 @@ app.put('/api/notifications', requireAuth, requireRole('super_admin', 'customer'
 });
 
 app.post('/api/notifications/test-telegram', requireAuth, requireRole('super_admin', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
-  const siteId = resolveScopedSiteId(req) || 'site-01';
+  const siteId = await resolveRequiredSiteId(req, res, req.body?.siteId);
+  if (!siteId) return; // checked
   const settings = await store.getNotifications(siteId);
   const botToken = req.body?.botToken && !String(req.body.botToken).startsWith('••••') ? String(req.body.botToken) : settings.telegramBotToken || '';
   const chatId = req.body?.chatId ? String(req.body.chatId) : settings.telegramChatId || '';
@@ -984,7 +1194,8 @@ app.get('/api/push/vapid-public-key', requireAuth, (_req: Request, res: Response
 
 app.post('/api/push/subscribe', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const { subscription } = req.body || {};
-  const siteId = resolveScopedSiteId(req, req.body?.siteId) || 'site-01';
+  const siteId = await resolveRequiredSiteId(req, res, req.body?.siteId);
+  if (!siteId) return; // checked
   if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
     return res.status(400).json({ error: 'Valid PushSubscription object is required' });
   }
@@ -999,7 +1210,8 @@ app.post('/api/push/subscribe', requireAuth, async (req: AuthenticatedRequest, r
 });
 
 app.post('/api/push/test', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const siteId = resolveScopedSiteId(req) || 'site-01';
+  const siteId = await resolveRequiredSiteId(req, res, req.body?.siteId);
+  if (!siteId) return; // checked
   const subs = await store.getPushSubscriptions(siteId);
   const result = await notificationDispatcher.sendWebPushToAll(
     DATA_DIR,
@@ -1021,7 +1233,8 @@ app.get('/api/vehicles', requireAuth, async (req: AuthenticatedRequest, res: Res
 
 app.post('/api/vehicles', requireAuth, requireRole('super_admin', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
   const body = req.body || {};
-  const siteId = resolveScopedSiteId(req, body.siteId) || 'site-01';
+  const siteId = await resolveRequiredSiteId(req, res, body.siteId);
+  if (!siteId) return; // checked
   const veh = {
     id: `veh-${Date.now()}`,
     plateNumber: String(body.plateNumber || '').toUpperCase().slice(0, 24),
@@ -1049,7 +1262,8 @@ app.get('/api/suspects', requireAuth, async (req: AuthenticatedRequest, res: Res
 
 app.post('/api/suspects', requireAuth, requireRole('super_admin', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
   const body = req.body || {};
-  const siteId = resolveScopedSiteId(req, body.siteId) || 'site-01';
+  const siteId = await resolveRequiredSiteId(req, res, body.siteId);
+  if (!siteId) return; // checked
   const sus = {
     id: `sus-${Date.now()}`,
     alias: String(body.alias || 'Unknown Person').slice(0, 80),
@@ -1072,7 +1286,8 @@ app.delete('/api/suspects/:id', requireAuth, requireRole('super_admin', 'custome
 });
 
 app.post('/api/sos/broadcast', requireAuth, requireRole('super_admin', 'customer'), async (req: AuthenticatedRequest, res: Response) => {
-  const siteId = resolveScopedSiteId(req, req.body?.siteId) || 'site-01';
+  const siteId = await resolveRequiredSiteId(req, res, req.body?.siteId);
+  if (!siteId) return; // checked
   const sites = await store.getSites(siteId);
   const site = sites[0] || { id: siteId, name: 'Monitored Facility' };
 

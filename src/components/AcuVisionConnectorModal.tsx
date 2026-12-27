@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   X, Check, ShieldCheck, AlertCircle, RefreshCw, Lock, 
   Eye, EyeOff, Server, Laptop, ChevronRight, CheckCircle2, 
@@ -7,12 +7,14 @@ import {
   Smartphone, Copy, CheckCheck, Wifi
 } from 'lucide-react';
 import { Camera } from '../types/index.ts';
-import { apiFetch } from '../utils/api.ts';
+import { apiFetch, apiFetchDiscoveredDevices } from '../utils/api.ts';
+import { downloadPhase1Zip } from '../utils/zipExporter.ts';
 
 interface AcuVisionConnectorModalProps {
   isOpen: boolean;
   onClose: () => void;
   onCamerasAdded: (cameras: Camera[]) => void;
+  siteId?: string;
   language?: 'en' | 'hi';
 }
 
@@ -30,10 +32,20 @@ export const AcuVisionConnectorModal: React.FC<AcuVisionConnectorModalProps> = (
   isOpen,
   onClose,
   onCamerasAdded,
+  siteId,
   language = 'en',
 }) => {
   // Stepper: 1 = NVR Credentials, 2 = Local Probe, 3 = Select Cameras, 4 = Choose AI, 5 = Activate & Confirm
   const [step, setStep] = useState<1 | 2 | 3 | 4 | 5>(1);
+  const [lanDiscoveredDevices, setLanDiscoveredDevices] = useState<any[]>([]);
+  const [discoveredNvrId, setDiscoveredNvrId] = useState<string>('');
+
+  useEffect(() => {
+    if (!isOpen) return;
+    apiFetchDiscoveredDevices()
+      .then((res) => setLanDiscoveredDevices(Array.isArray(res?.devices) ? res.devices : []))
+      .catch(() => setLanDiscoveredDevices([]));
+  }, [isOpen]);
 
   // Step 1: NVR Configuration
   const [brand, setBrand] = useState<'hikvision' | 'cpplus' | 'dahua' | 'uniview' | 'axis' | 'other'>('hikvision');
@@ -79,7 +91,7 @@ export const AcuVisionConnectorModal: React.FC<AcuVisionConnectorModalProps> = (
         resolution: '1280x720 (Live MediaStream)',
         fps: 30,
         lastHeartbeat: 'Live Now',
-        siteId: 'site-01',
+        siteId: siteId || '',
         zonePoints: [
           { x: 10, y: 15 },
           { x: 90, y: 15 },
@@ -136,7 +148,7 @@ export const AcuVisionConnectorModal: React.FC<AcuVisionConnectorModalProps> = (
           password,
           authorized: authAuthorized,
           termsAgreed: termsAgreed,
-          siteId: 'site-01',
+          ...(siteId ? { siteId } : {}),
         }),
       });
 
@@ -146,6 +158,7 @@ export const AcuVisionConnectorModal: React.FC<AcuVisionConnectorModalProps> = (
       }
 
       setDeviceInfo(data.deviceInfo);
+      if (data.nvrId) setDiscoveredNvrId(data.nvrId);
 
       // Default selections: Entrance (1), Cash Counter (2), Warehouse (3), Parking (5) preselected
       const mappedChannels: DiscoveredChannelState[] = data.discoveredChannels.map((ch: any) => ({
@@ -214,10 +227,13 @@ export const AcuVisionConnectorModal: React.FC<AcuVisionConnectorModalProps> = (
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          siteId: 'site-01',
+          ...(siteId ? { siteId } : {}),
+          ...(discoveredNvrId ? { nvrId: discoveredNvrId } : {}),
           brand,
           localIp,
+          port: Number(port),
           username,
+          password,
           selectedCameras: selected.map((s) => ({
             channel: s.channel,
             name: s.name,
@@ -394,6 +410,37 @@ export const AcuVisionConnectorModal: React.FC<AcuVisionConnectorModalProps> = (
                 <Radio className="w-3.5 h-3.5" />
                 <span>Use Device Camera Instead</span>
               </button>
+            </div>
+          )}
+
+          {/* LAN Devices Discovered by Running Edge Agent */}
+          {step === 1 && lanDiscoveredDevices.length > 0 && (
+            <div className="p-3.5 bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 rounded-xl space-y-2 text-xs">
+              <div className="font-bold text-blue-900 dark:text-blue-200 flex items-center gap-1.5">
+                <Wifi className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <span>Discovered ONVIF / LAN NVRs on Your Network ({lanDiscoveredDevices.length})</span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {lanDiscoveredDevices.map((dev, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    onClick={() => {
+                      setLocalIp(dev.ip || '');
+                      setPort(Number(dev.port) || 554);
+                      if (dev.brand && dev.brand !== 'onvif') {
+                        setBrand(dev.brand);
+                      }
+                      setErrorMsg(null);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-blue-300 dark:border-blue-700 hover:border-blue-500 text-slate-900 dark:text-slate-100 font-mono text-[11px] flex items-center gap-2"
+                  >
+                    <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                    <span>{dev.name || dev.ip} ({dev.ip}:{dev.port || 554})</span>
+                    <span className="text-blue-600 dark:text-blue-400 font-sans font-semibold">Select →</span>
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 
@@ -1159,24 +1206,40 @@ export const AcuVisionConnectorModal: React.FC<AcuVisionConnectorModalProps> = (
 
               {/* Activation Details Card */}
               <div className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 max-w-lg mx-auto text-xs text-left space-y-3 font-mono">
-                <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2">
-                  <span className="text-slate-500">Pairing Token:</span>
-                  <span className="font-bold text-indigo-600 dark:text-indigo-400 text-sm">
-                    {activatedResult.pairingToken}
+                <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2 gap-2">
+                  <span className="text-slate-500">Credentials Vault:</span>
+                  <span className="font-bold text-emerald-600 dark:text-emerald-400">
+                    AES-256-GCM Encrypted in Postgres
                   </span>
                 </div>
+
+                {activatedResult.agentApiKey && (
+                  <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 space-y-1">
+                    <div className="text-[11px] font-bold text-amber-900 dark:text-amber-200">
+                      Edge Agent API Key (shown once — saved if you download ZIP):
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <code className="text-[11px] break-all text-slate-900 dark:text-slate-100">
+                        {activatedResult.agentApiKey}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(activatedResult.agentApiKey);
+                          setStatusNotice('Agent API key copied to clipboard.');
+                        }}
+                        className="px-2 py-1 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-[10px] font-semibold shrink-0"
+                      >
+                        Copy Key
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <div className="flex items-center justify-between">
                   <span className="text-slate-500">Security Architecture:</span>
                   <span className="text-emerald-600 dark:text-emerald-400 font-bold">
-                    Outbound TLS 1.3 (Zero Ports Open)
-                  </span>
-                </div>
-
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-500">CERT-In Compliance:</span>
-                  <span className="text-emerald-600 dark:text-emerald-400">
-                    Least-Privilege Verified (acuvision_agent)
+                    {activatedResult.agentApiKey ? 'Outbound HTTPS + X-Agent-Key' : 'Cloud Direct RTSP'}
                   </span>
                 </div>
 
@@ -1188,44 +1251,50 @@ export const AcuVisionConnectorModal: React.FC<AcuVisionConnectorModalProps> = (
                 </div>
               </div>
 
-              {/* Connector Options for Customer */}
+              {/* Pre-configured Edge Agent Download */}
               <div className="max-w-lg mx-auto bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-900/60 rounded-xl p-3.5 text-xs text-left space-y-2">
                 <span className="font-bold text-indigo-900 dark:text-indigo-200 block">
-                  How the Connector keeps running 24/7:
+                  Run the On-Site Edge Agent (For Local 192.168.x.x NVRs):
                 </span>
                 <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                  No dedicated hardware needed. The lightweight connector software runs in the background on your shop's existing computer, billing PC, server, or edge box.
+                  Download the pre-configured ZIP with <code className="font-mono">agent_config.json</code> ready to run on your shop PC — streams live frames & verified alerts with zero open router ports.
                 </p>
                 <div className="flex flex-wrap gap-2 pt-1">
                   <button
+                    type="button"
                     onClick={() => {
-                      setStatusNotice(`Windows Connector installer setup initiated with token: ${activatedResult.pairingToken}`);
-                      setTimeout(() => setStatusNotice(null), 5000);
+                      void downloadPhase1Zip({
+                        siteId: siteId || activatedResult.cameras?.[0]?.siteId || '',
+                        agentApiKey: activatedResult.agentApiKey || '',
+                        cameras: (activatedResult.cameras || []).map((c: Camera) => ({
+                          id: c.id,
+                          name: c.name,
+                        })),
+                      });
+                      setStatusNotice('Downloaded acuvision-edge-agent.zip with agent_config.json!');
                     }}
-                    className="flex items-center gap-1.5 px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 text-[11px] font-semibold hover:bg-slate-50 transition-colors"
+                    className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[11px] font-semibold transition-colors"
                   >
-                    <Download className="w-3.5 h-3.5 text-indigo-500" />
-                    <span>Download Windows Connector (.exe)</span>
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download Pre-Configured Agent (.zip)</span>
                   </button>
 
                   <button
+                    type="button"
                     onClick={() => {
-                      const cmd = `docker run -d --name acuvision-connector acuvision/agent:latest --token ${activatedResult.pairingToken}`;
-                      if (navigator.clipboard?.writeText) {
-                        navigator.clipboard.writeText(cmd);
-                      }
-                      setStatusNotice(`Docker command copied to clipboard: ${cmd}`);
-                      setTimeout(() => setStatusNotice(null), 5000);
+                      const cmd = 'pip install -r requirements.txt && python edge_agent.py';
+                      navigator.clipboard?.writeText(cmd);
+                      setStatusNotice(`Copied run command: ${cmd}`);
                     }}
                     className="flex items-center gap-1.5 px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 text-[11px] font-semibold hover:bg-slate-50 transition-colors"
                   >
                     <Terminal className="w-3.5 h-3.5 text-slate-500" />
-                    <span>Linux / Docker One-Liner</span>
+                    <span>Copy Run Command</span>
                   </button>
                 </div>
 
                 {statusNotice && (
-                  <div className="mt-2 p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/70 border border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 text-[11px] font-mono animate-in fade-in duration-150 flex items-center gap-2">
+                  <div className="mt-2 p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/70 border border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 text-[11px] font-mono flex items-center gap-2">
                     <CheckCheck className="w-4 h-4 text-emerald-500 shrink-0" />
                     <span>{statusNotice}</span>
                   </div>

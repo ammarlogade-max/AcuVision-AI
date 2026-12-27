@@ -1,5 +1,6 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { assertSafeHttpImageUrl } from './security.ts';
+import { trackingEngine } from './trackingEngine.ts';
 
 export interface DetectionResult {
   incidentDetected: boolean;
@@ -18,15 +19,30 @@ export interface DetectionResult {
   analysisError?: boolean;
   modelUsed?: string;
   detectedTimestamp?: string;
+  inferenceMs?: number;
+  temporalVerified?: boolean;
 }
 
 let lastCallTimestamp = 0;
 const MIN_CALL_INTERVAL_MS = Number(process.env.GEMINI_MIN_INTERVAL_MS || 2500);
 
+let totalInferences = 0;
+let totalInferenceLatencyMs = 0;
+let lastModelUsed = '';
+
+export function getIncidentDetectorMetrics() {
+  return {
+    totalInferences,
+    avgInferenceLatencyMs: totalInferences > 0 ? Math.round(totalInferenceLatencyMs / totalInferences) : 0,
+    lastModelUsed: lastModelUsed || process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+  };
+}
+
 export async function analyzeSecurityFrame(
   base64Image: string,
   incidentHint?: string,
-  frameTimestamps?: string[]
+  frameTimestamps?: string[],
+  cameraId: string = 'cam-live'
 ): Promise<DetectionResult> {
   const apiKey = process.env.GEMINI_API_KEY;
 
@@ -116,6 +132,7 @@ Return ONLY a valid JSON object matching the requested schema. If no genuine sec
     let response: any = null;
     let usedModel = '';
 
+    const inferenceStartedAt = Date.now();
     for (const model of modelsToTry) {
       try {
         response = await ai.models.generateContent({
@@ -206,8 +223,54 @@ Return ONLY a valid JSON object matching the requested schema. If no genuine sec
     }
 
     lastCallTimestamp = Date.now();
+    const inferenceMs = Math.max(1, lastCallTimestamp - inferenceStartedAt);
+    totalInferences++;
+    totalInferenceLatencyMs += inferenceMs;
+    lastModelUsed = usedModel;
+
     const parsed: DetectionResult = JSON.parse(response.text || '{}');
-    return { ...parsed, modelUsed: usedModel };
+
+    // Confidence & multi-frame temporal gate to suppress transient false alarms
+    if (parsed.incidentDetected && parsed.incidentType !== 'none') {
+      const conf = Number(parsed.confidence || 0);
+      if (conf < 0.55) {
+        return {
+          ...parsed,
+          incidentDetected: false,
+          incidentType: 'none',
+          severity: 'low',
+          temporalVerified: false,
+          inferenceMs,
+          modelUsed: usedModel,
+          summary: 'Low-confidence anomaly suppressed.',
+          details: `Detected ${parsed.incidentType} at ${Math.round(conf * 100)}% confidence (below 55% threshold).`,
+        };
+      }
+
+      const temporal = trackingEngine.verifyTemporalConsistency({
+        cameraId,
+        incidentType: parsed.incidentType,
+        confidence: conf,
+        frameCount: Array.isArray(frameTimestamps) ? frameTimestamps.length : 1,
+      });
+
+      if (!temporal.verified) {
+        return {
+          ...parsed,
+          incidentDetected: false,
+          incidentType: 'none',
+          temporalVerified: false,
+          inferenceMs,
+          modelUsed: usedModel,
+          summary: 'Candidate anomaly awaiting multi-frame confirmation.',
+          details: `${parsed.summary} (Confidence ${Math.round(conf * 100)}% requires 2nd corroborating frame to prevent false alarm.)`,
+        };
+      }
+
+      return { ...parsed, modelUsed: usedModel, inferenceMs, temporalVerified: true };
+    }
+
+    return { ...parsed, modelUsed: usedModel, inferenceMs, temporalVerified: false };
   } catch (err: any) {
     lastCallTimestamp = Date.now();
     const rawMsg = err?.message || 'Temporarily unavailable';

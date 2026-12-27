@@ -1,17 +1,18 @@
 {
-  "server_url": "https://your-backend.onrender.com",
-  "site_id": "site-01",
-  "activation_code": "REPLACE_WITH_SITE_ACTIVATION_CODE",
+  "server_url": "https://acuvision-ai-dn2m.onrender.com",
+  "site_id": "REPLACE_WITH_YOUR_SITE_ID",
+  "agent_api_key": "REPLACE_WITH_ACU_LIVE_KEY",
+  "activation_code": "",
   "heartbeat_interval_sec": 60,
-  "enable_cloud_verify": true,
   "cameras": [
     {
       "id": "cam-01",
       "name": "Store Entrance",
       "brand": "hikvision",
-      "rtsp_url": "rtsp://admin:YOUR_DVR_PASSWORD@192.168.1.64:554/Streaming/Channels/102",
+      "rtsp_url": "rtsp://acuvision_agent:YOUR_LEAST_PRIVILEGE_PASSWORD@192.168.1.64:554/Streaming/Channels/102",
       "fps_target": 4,
-      "zone_polygon": [[20, 20], [80, 20], [80, 85], [20, 85]]
+      "stream_relay": true,
+      "zone_polygon": [[15, 20], [85, 20], [85, 85], [15, 85]]
     }
   ]
 }

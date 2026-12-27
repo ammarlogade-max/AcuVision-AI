@@ -107,13 +107,13 @@ export default function App() {
     }
   }, [theme]);
 
-  const [cameras, setCameras] = useState<Camera[]>(INITIAL_CAMERAS);
-  const [alerts, setAlerts] = useState<Alert[]>(INITIAL_ALERTS);
-  const [rules, setRules] = useState<SecurityRule[]>(INITIAL_RULES);
-  const [sites, setSites] = useState<CustomerSite[]>(INITIAL_SITES);
-  const [leads, setLeads] = useState<InstallerLead[]>(INITIAL_LEADS);
-  const [activationCodes, setActivationCodes] = useState<ActivationCode[]>(INITIAL_CODES);
-  const [auditLogs, setAuditLogs] = useState<AuditLog[]>(INITIAL_AUDIT_LOGS);
+  const [cameras, setCameras] = useState<Camera[]>([]);
+  const [alerts, setAlerts] = useState<Alert[]>([]);
+  const [rules, setRules] = useState<SecurityRule[]>([]);
+  const [sites, setSites] = useState<CustomerSite[]>([]);
+  const [leads, setLeads] = useState<InstallerLead[]>([]);
+  const [activationCodes, setActivationCodes] = useState<ActivationCode[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [notifications, setNotifications] = useState<NotificationSetting>(INITIAL_NOTIFICATIONS);
   const [activeToastAlert, setActiveToastAlert] = useState<Alert | null>(null);
   const [alarmState, setAlarmState] = useState<{ isPlaying: boolean; isMuted: boolean }>({
@@ -188,6 +188,11 @@ export default function App() {
     setCurrentUser(null);
     setAlerts([]);
     setCameras([]);
+    setRules([]);
+    setSites([]);
+    setLeads([]);
+    setActivationCodes([]);
+    setAuditLogs([]);
   };
 
   const handleAddCamera = async (newCam: Camera) => {

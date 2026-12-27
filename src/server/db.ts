@@ -13,16 +13,9 @@ import {
   UserRole,
 } from '../types/index.ts';
 import {
-  INITIAL_ALERTS,
-  INITIAL_CAMERAS,
-  INITIAL_RULES,
-  INITIAL_SITES,
-  INITIAL_LEADS,
-  INITIAL_CODES,
-  INITIAL_AUDIT_LOGS,
   INITIAL_NOTIFICATIONS,
 } from '../data/initialData.ts';
-import { hashPassword } from './security.ts';
+import { encryptSecret, hashAgentApiKey, hashPassword } from './security.ts';
 import { PushSubscriptionRecord } from './notifications.ts';
 
 export interface UserAccount {
@@ -34,6 +27,31 @@ export interface UserAccount {
   siteId?: string;
   phone?: string;
   createdAt: string;
+}
+
+export interface NvrVaultRecord {
+  id: string;
+  siteId: string;
+  name: string;
+  brand: string;
+  host: string;
+  port: number;
+  channelsCount: number;
+  connectivityMode: string;
+  status: string;
+  secretVaultCipher: string;
+  discoveredChannels: any[];
+  lastHeartbeat: string;
+}
+
+export interface AgentApiKeyRecord {
+  id: string;
+  siteId: string;
+  keyHash: string;
+  deviceFingerprint: string;
+  isActive: boolean;
+  createdAt: string;
+  lastUsedAt?: string;
 }
 
 export interface VehicleRecord {
@@ -68,14 +86,16 @@ export interface DatabaseSchema {
   sites: CustomerSite[];
   cameras: Camera[];
   alerts: Alert[];
-  rules: SecurityRule[];
+  rules: Array<SecurityRule & { siteId?: string }>;
   leads: InstallerLead[];
   activationCodes: ActivationCode[];
   auditLogs: AuditLog[];
-  notifications: NotificationSetting;
+  notifications: Record<string, NotificationSetting>;
   pushSubscriptions: PushSubscriptionRecord[];
   vehicles: VehicleRecord[];
   suspects: SuspectRecord[];
+  nvrs: NvrVaultRecord[];
+  agentApiKeys: AgentApiKeyRecord[];
   agentHeartbeats: Record<
     string,
     { lastSeen: string; cpu: number; fps: number; online: boolean; fingerprint: string }
@@ -86,49 +106,23 @@ export const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.c
 const SNAPSHOTS_DIR = path.join(DATA_DIR, 'snapshots');
 const DB_FILE = path.resolve(DATA_DIR, 'acuvision-store.json');
 
-function buildInitialUsers(): UserAccount[] {
-  const adminPass = process.env.DEFAULT_ADMIN_PASSWORD || 'adminPassword2026';
-  const installerPass = process.env.DEFAULT_INSTALLER_PASSWORD || 'installerPass2026';
-  const customerPass = process.env.DEFAULT_CUSTOMER_PASSWORD || 'customerPass2026';
-  const viewerPass = process.env.DEFAULT_VIEWER_PASSWORD || 'viewerPass2026';
-
+/**
+ * Only bootstraps a super admin account when BOTH explicit environment variables are supplied.
+ * Zero hardcoded demo accounts or default passwords exist.
+ */
+function buildInitialUsersFromEnv(): UserAccount[] {
+  const email = (process.env.BOOTSTRAP_SUPER_ADMIN_EMAIL || '').trim().toLowerCase();
+  const pass = (process.env.BOOTSTRAP_SUPER_ADMIN_PASSWORD || '').trim();
+  if (!email || pass.length < 12) {
+    return [];
+  }
   return [
     {
-      id: 'user-admin',
-      email: 'admin@acuvision.ai',
-      password: hashPassword(adminPass),
-      name: 'System Owner (Admin)',
+      id: `user-admin-${crypto.randomBytes(4).toString('hex')}`,
+      email,
+      password: hashPassword(pass),
+      name: 'Platform Administrator',
       role: 'super_admin',
-      phone: '+91 98201 00000',
-      createdAt: new Date().toISOString(),
-    },
-    {
-      id: 'user-installer',
-      email: 'installer@acuvision.ai',
-      password: hashPassword(installerPass),
-      name: 'Certified Installer',
-      role: 'installer',
-      phone: '+91 98401 22910',
-      createdAt: new Date().toISOString(),
-    },
-    {
-      id: 'user-customer',
-      email: 'ramesh@sharma-electronics.com',
-      password: hashPassword(customerPass),
-      name: 'Store Owner',
-      role: 'customer',
-      siteId: 'site-01',
-      phone: '+91 98201 44821',
-      createdAt: new Date().toISOString(),
-    },
-    {
-      id: 'user-viewer',
-      email: 'pooja@gmail.com',
-      password: hashPassword(viewerPass),
-      name: 'Store Staff (Viewer)',
-      role: 'viewer',
-      siteId: 'site-01',
-      phone: '+91 98201 44822',
       createdAt: new Date().toISOString(),
     },
   ];
@@ -154,49 +148,64 @@ class PersistentDatabase {
       if (fs.existsSync(DB_FILE)) {
         const raw = fs.readFileSync(DB_FILE, 'utf-8');
         const parsed = JSON.parse(raw);
-        const users: UserAccount[] = (parsed.users || buildInitialUsers()).map((u: UserAccount) => ({
-          ...u,
-          // Transparently upgrade any legacy plaintext passwords on load
-          password: u.password?.startsWith('scrypt$') ? u.password : hashPassword(u.password || crypto.randomBytes(12).toString('hex')),
-        }));
+        const users: UserAccount[] = (parsed.users || []).filter(
+          (u: UserAccount) => u.password?.startsWith('scrypt$')
+        );
+        const envAdmins = buildInitialUsersFromEnv();
+        for (const admin of envAdmins) {
+          if (!users.some((u) => u.email.toLowerCase() === admin.email.toLowerCase())) {
+            users.push(admin);
+          }
+        }
+
+        const notifMap: Record<string, NotificationSetting> =
+          parsed.notifications && typeof parsed.notifications === 'object' && !('webPushEnabled' in parsed.notifications)
+            ? parsed.notifications
+            : {};
 
         return {
           users,
-          sites: parsed.sites || INITIAL_SITES,
-          cameras: parsed.cameras || INITIAL_CAMERAS,
-          alerts: parsed.alerts || INITIAL_ALERTS,
-          rules: parsed.rules || INITIAL_RULES,
-          leads: parsed.leads || INITIAL_LEADS,
-          activationCodes: parsed.activationCodes || INITIAL_CODES,
-          auditLogs: parsed.auditLogs || INITIAL_AUDIT_LOGS,
-          notifications: parsed.notifications || INITIAL_NOTIFICATIONS,
-          pushSubscriptions: parsed.pushSubscriptions || [],
-          vehicles: parsed.vehicles || [],
-          suspects: parsed.suspects || [],
+          sites: Array.isArray(parsed.sites) ? parsed.sites : [],
+          cameras: Array.isArray(parsed.cameras) ? parsed.cameras : [],
+          alerts: Array.isArray(parsed.alerts) ? parsed.alerts : [],
+          rules: Array.isArray(parsed.rules) ? parsed.rules : [],
+          leads: Array.isArray(parsed.leads) ? parsed.leads : [],
+          activationCodes: Array.isArray(parsed.activationCodes) ? parsed.activationCodes : [],
+          auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+          notifications: notifMap,
+          pushSubscriptions: Array.isArray(parsed.pushSubscriptions) ? parsed.pushSubscriptions : [],
+          vehicles: Array.isArray(parsed.vehicles) ? parsed.vehicles : [],
+          suspects: Array.isArray(parsed.suspects) ? parsed.suspects : [],
+          nvrs: Array.isArray(parsed.nvrs) ? parsed.nvrs : [],
+          agentApiKeys: Array.isArray(parsed.agentApiKeys) ? parsed.agentApiKeys : [],
           agentHeartbeats: parsed.agentHeartbeats || {},
         };
       }
     } catch (err) {
-      console.error('Failed to load database file, falling back to initial data:', err);
+      console.error('Failed to load local dev store:', err);
     }
 
     const defaultState: DatabaseSchema = {
-      users: buildInitialUsers(),
-      sites: INITIAL_SITES,
-      cameras: INITIAL_CAMERAS,
-      alerts: INITIAL_ALERTS,
-      rules: INITIAL_RULES,
-      leads: INITIAL_LEADS,
-      activationCodes: INITIAL_CODES,
-      auditLogs: INITIAL_AUDIT_LOGS,
-      notifications: INITIAL_NOTIFICATIONS,
+      users: buildInitialUsersFromEnv(),
+      sites: [],
+      cameras: [],
+      alerts: [],
+      rules: [],
+      leads: [],
+      activationCodes: [],
+      auditLogs: [],
+      notifications: {},
       pushSubscriptions: [],
       vehicles: [],
       suspects: [],
+      nvrs: [],
+      agentApiKeys: [],
       agentHeartbeats: {},
     };
 
-    this.persist(defaultState);
+    if (process.env.NODE_ENV !== 'production') {
+      this.persist(defaultState);
+    }
     return defaultState;
   }
 
@@ -217,9 +226,9 @@ class PersistentDatabase {
   }
 
   /**
-   * Offloads inline base64 data URI snapshots to disk files so JSON store stays tiny.
+   * Offloads inline base64 data URI snapshots to site-scoped disk files in local dev mode.
    */
-  public saveSnapshotToDisk(alertId: string, base64OrDataUri: string): string {
+  public saveSnapshotToDisk(alertId: string, base64OrDataUri: string, siteId: string = 'site'): string {
     if (!base64OrDataUri) return '';
     if (base64OrDataUri.startsWith('/api/snapshots/') || base64OrDataUri.startsWith('https://')) {
       return base64OrDataUri;
@@ -229,7 +238,9 @@ class PersistentDatabase {
     const ext = match?.[1]?.toLowerCase() === 'png' ? 'png' : 'jpg';
     try {
       if (!fs.existsSync(SNAPSHOTS_DIR)) fs.mkdirSync(SNAPSHOTS_DIR, { recursive: true });
-      const fileName = `snap_${alertId.replace(/[^a-zA-Z0-9_-]/g, '')}.${ext}`;
+      const safeSite = siteId.replace(/[^a-zA-Z0-9_-]/g, '');
+      const safeAlert = alertId.replace(/[^a-zA-Z0-9_-]/g, '');
+      const fileName = `snap_${safeSite}__${safeAlert}.${ext}`;
       fs.writeFileSync(path.join(SNAPSHOTS_DIR, fileName), Buffer.from(rawB64, 'base64'));
       return `/api/snapshots/${fileName}`;
     } catch {
@@ -280,7 +291,7 @@ class PersistentDatabase {
   createAlert(alert: Alert): Alert {
     const cleanSnapshot =
       alert.snapshotUrl && alert.snapshotUrl.startsWith('data:image/')
-        ? this.saveSnapshotToDisk(alert.id, alert.snapshotUrl)
+        ? this.saveSnapshotToDisk(alert.id, alert.snapshotUrl, alert.siteId)
         : alert.snapshotUrl;
     const saved: Alert = { ...alert, snapshotUrl: cleanSnapshot || '' };
     this.data.alerts.unshift(saved);
@@ -360,19 +371,22 @@ class PersistentDatabase {
     return false;
   }
 
-  // --- Rules ---
-  getRules(): SecurityRule[] {
+  // --- Rules (Site-Scoped) ---
+  getRules(siteId?: string): SecurityRule[] {
+    if (siteId) {
+      return this.data.rules.filter((r) => !r.siteId || r.siteId === siteId);
+    }
     return this.data.rules;
   }
 
-  createRule(rule: SecurityRule): SecurityRule {
+  createRule(rule: SecurityRule & { siteId?: string }): SecurityRule {
     this.data.rules.push(rule);
     this.persist(this.data);
     return rule;
   }
 
-  updateRule(id: string, updates: Partial<SecurityRule>): SecurityRule {
-    const idx = this.data.rules.findIndex((r) => r.id === id);
+  updateRule(id: string, updates: Partial<SecurityRule>, siteId?: string): SecurityRule {
+    const idx = this.data.rules.findIndex((r) => r.id === id && (!siteId || !r.siteId || r.siteId === siteId));
     if (idx === -1) throw new Error(`Rule not found: ${id}`);
     this.data.rules[idx] = { ...this.data.rules[idx], ...updates };
     this.persist(this.data);
@@ -382,6 +396,66 @@ class PersistentDatabase {
   // --- Sites ---
   getSites(): CustomerSite[] {
     return this.data.sites;
+  }
+
+  createSite(site: CustomerSite): CustomerSite {
+    this.data.sites.push(site);
+    this.persist(this.data);
+    return site;
+  }
+
+  // --- NVRs & Agent Keys (Local Dev Only) ---
+  getNvrs(siteId?: string): NvrVaultRecord[] {
+    return siteId ? this.data.nvrs.filter((n) => n.siteId === siteId) : this.data.nvrs;
+  }
+
+  upsertNvr(nvr: NvrVaultRecord): NvrVaultRecord {
+    const idx = this.data.nvrs.findIndex((n) => n.id === nvr.id);
+    if (idx >= 0) this.data.nvrs[idx] = nvr;
+    else this.data.nvrs.push(nvr);
+    this.persist(this.data);
+    return nvr;
+  }
+
+  createAgentApiKey(siteId: string, rawKey: string, deviceFingerprint: string): AgentApiKeyRecord {
+    const rec: AgentApiKeyRecord = {
+      id: `key-${crypto.randomBytes(5).toString('hex')}`,
+      siteId,
+      keyHash: hashAgentApiKey(rawKey),
+      deviceFingerprint,
+      isActive: true,
+      createdAt: new Date().toISOString(),
+    };
+    this.data.agentApiKeys.push(rec);
+    this.persist(this.data);
+    return rec;
+  }
+
+  listAgentApiKeys(siteId: string): AgentApiKeyRecord[] {
+    return this.data.agentApiKeys.filter((k) => k.siteId === siteId);
+  }
+
+  revokeAgentApiKey(id: string, siteId?: string): boolean {
+    const rec = this.data.agentApiKeys.find((k) => k.id === id && (!siteId || k.siteId === siteId));
+    if (!rec) return false;
+    rec.isActive = false;
+    this.persist(this.data);
+    return true;
+  }
+
+  verifyAgentApiKey(rawKey: string, fingerprint: string): { valid: boolean; siteId?: string; keyId?: string; error?: string } {
+    const keyHash = hashAgentApiKey(rawKey);
+    const rec = this.data.agentApiKeys.find((k) => k.keyHash === keyHash && k.isActive);
+    if (!rec) return { valid: false, error: 'Invalid or revoked Edge Agent API key' };
+    if (rec.deviceFingerprint && rec.deviceFingerprint !== fingerprint) {
+      return { valid: false, error: 'Edge Agent hardware fingerprint mismatch' };
+    }
+    if (!rec.deviceFingerprint && fingerprint) {
+      rec.deviceFingerprint = fingerprint;
+    }
+    rec.lastUsedAt = new Date().toISOString();
+    this.persist(this.data);
+    return { valid: true, siteId: rec.siteId, keyId: rec.id };
   }
 
   updateSite(id: string, updates: Partial<CustomerSite>): CustomerSite {
@@ -568,11 +642,14 @@ class PersistentDatabase {
   }
 
   // --- Audit Logs ---
-  getAuditLogs(): AuditLog[] {
+  getAuditLogs(siteId?: string): AuditLog[] {
+    if (siteId) {
+      return this.data.auditLogs.filter((l: any) => !l.siteId || l.siteId === siteId);
+    }
     return this.data.auditLogs;
   }
 
-  createAuditLog(log: AuditLog): AuditLog {
+  createAuditLog(log: AuditLog & { siteId?: string }): AuditLog {
     this.data.auditLogs.unshift(log);
     if (this.data.auditLogs.length > 500) {
       this.data.auditLogs.length = 500;
@@ -582,14 +659,25 @@ class PersistentDatabase {
   }
 
   // --- Notifications ---
-  getNotifications(): NotificationSetting {
-    return this.data.notifications;
+  getNotifications(siteId: string = 'site-01'): NotificationSetting {
+    return (
+      this.data.notifications[siteId] || {
+        ...INITIAL_NOTIFICATIONS,
+        recipientEmail: '',
+        telegramBotToken: '',
+      }
+    );
   }
 
-  updateNotifications(updates: Partial<NotificationSetting>): NotificationSetting {
-    this.data.notifications = { ...this.data.notifications, ...updates };
+  updateNotifications(updates: Partial<NotificationSetting>, siteId: string = 'site-01'): NotificationSetting {
+    const current = this.getNotifications(siteId);
+    const merged: NotificationSetting = { ...current, ...updates };
+    if (merged.telegramBotToken && !merged.telegramBotToken.startsWith('v1:')) {
+      merged.telegramBotToken = encryptSecret(merged.telegramBotToken);
+    }
+    this.data.notifications[siteId] = merged;
     this.persist(this.data);
-    return this.data.notifications;
+    return merged;
   }
 }
 

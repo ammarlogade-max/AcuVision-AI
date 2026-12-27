@@ -13,35 +13,37 @@ export interface TrackedObject {
   state: 'entering' | 'active' | 'loitering' | 'exited';
 }
 
+interface TemporalCandidate {
+  cameraId: string;
+  incidentType: string;
+  timestamps: number[];
+  confidences: number[];
+}
+
 /**
- * Phase Z27: Tracking & Temporal Engine
- * Correlates bounding boxes across successive video frames,
- * maintains track histories, and calculates dwell time.
+ * Multi-object Centroid Tracker & Multi-Frame Temporal Verification Engine.
+ * Correlates detections across frames and suppresses transient 1-frame noise.
  */
 export class TrackingEngine {
   private activeTracks: Map<string, TrackedObject> = new Map();
+  private temporalCandidates: Map<string, TemporalCandidate> = new Map();
   private trackCounter = 1000;
   private maxDwellBeforeLoiterSec = 15;
 
-  /**
-   * Updates tracks with new detections from a frame
-   */
   public updateTracks(cameraId: string, detections: BoundingBox[]): TrackedObject[] {
     const now = Date.now();
     const updated: TrackedObject[] = [];
 
     for (const det of detections) {
-      // Find matching track based on spatial proximity (IoU / centroid distance)
       const centroidX = (det.box2d[1] + det.box2d[3]) / 2;
       const centroidY = (det.box2d[0] + det.box2d[2]) / 2;
 
       let matchedTrack: TrackedObject | null = null;
-
       for (const track of this.activeTracks.values()) {
         if (track.cameraId === cameraId && track.label === det.label) {
           const lastPoint = track.centroidHistory[track.centroidHistory.length - 1];
           const dist = Math.hypot(centroidX - lastPoint.x, centroidY - lastPoint.y);
-          if (dist < 150) { // Spatial threshold
+          if (dist < 150) {
             matchedTrack = track;
             break;
           }
@@ -54,16 +56,9 @@ export class TrackingEngine {
         matchedTrack.currentBox = det.box2d;
         matchedTrack.centroidHistory.push({ x: centroidX, y: centroidY, t: now });
         if (matchedTrack.centroidHistory.length > 30) matchedTrack.centroidHistory.shift();
-
-        if (matchedTrack.dwellTimeSeconds >= this.maxDwellBeforeLoiterSec) {
-          matchedTrack.state = 'loitering';
-        } else {
-          matchedTrack.state = 'active';
-        }
-
+        matchedTrack.state = matchedTrack.dwellTimeSeconds >= this.maxDwellBeforeLoiterSec ? 'loitering' : 'active';
         updated.push(matchedTrack);
       } else {
-        // Create new Track ID
         this.trackCounter++;
         const newTrack: TrackedObject = {
           trackId: `TRK-${this.trackCounter}`,
@@ -82,7 +77,6 @@ export class TrackingEngine {
       }
     }
 
-    // Evict stale tracks (unseen for > 8 seconds)
     for (const [id, track] of this.activeTracks.entries()) {
       if (now - track.lastSeenMs > 8000) {
         track.state = 'exited';
@@ -93,10 +87,54 @@ export class TrackingEngine {
     return updated;
   }
 
+  /**
+   * Verifies temporal consistency across frames:
+   * - Multi-panel storyboards (frameCount > 1) are already temporally verified in 1 pass.
+   * - High-confidence (>= 0.80) threats pass immediately.
+   * - Lower-confidence single-frame detections require >= 2 sightings within 20s to avoid false alarms.
+   */
+  public verifyTemporalConsistency(params: {
+    cameraId: string;
+    incidentType: string;
+    confidence: number;
+    frameCount: number;
+  }): { verified: boolean; hitsInWindow: number } {
+    const { cameraId, incidentType, confidence, frameCount } = params;
+    if (frameCount > 1 || confidence >= 0.8) {
+      return { verified: true, hitsInWindow: Math.max(frameCount, 1) };
+    }
+
+    const now = Date.now();
+    const key = `${cameraId}:${incidentType}`;
+    const existing = this.temporalCandidates.get(key) || {
+      cameraId,
+      incidentType,
+      timestamps: [],
+      confidences: [],
+    };
+
+    const windowMs = 20_000;
+    const recentPairs = existing.timestamps
+      .map((t, idx) => ({ t, c: existing.confidences[idx] }))
+      .filter((p) => now - p.t <= windowMs);
+    recentPairs.push({ t: now, c: confidence });
+
+    this.temporalCandidates.set(key, {
+      cameraId,
+      incidentType,
+      timestamps: recentPairs.map((p) => p.t),
+      confidences: recentPairs.map((p) => p.c),
+    });
+
+    return {
+      verified: recentPairs.length >= 2,
+      hitsInWindow: recentPairs.length,
+    };
+  }
+
   public getActiveTracks(cameraId?: string): TrackedObject[] {
     const all = Array.from(this.activeTracks.values());
-    if (cameraId) return all.filter(t => t.cameraId === cameraId);
-    return all;
+    return cameraId ? all.filter((t) => t.cameraId === cameraId) : all;
   }
 }
 

@@ -356,3 +356,56 @@ export async function apiBroadcastEmergencySos(siteId: string, channels: any): P
   if (!res.ok) throw new Error('Failed to broadcast SOS');
   return res.json();
 }
+
+// --- Edge Agent Keys, LAN Discovery & AI Accuracy Metrics ---
+export interface AccuracyMetricsResponse {
+  totalAlerts: number;
+  triagedTotal: number;
+  realCount: number;
+  falseAlarmCount: number;
+  resolvedCount: number;
+  newCount: number;
+  precisionPct: number | null;
+  falseAlarmRatePct: number | null;
+  avgConfidencePct: number | null;
+  byType: Array<{ incidentType: string; total: number; real: number; falseAlarm: number }>;
+  engine?: {
+    totalInferences: number;
+    avgInferenceLatencyMs: number;
+    lastModelUsed: string;
+  };
+}
+
+export async function apiFetchAccuracyMetrics(siteId?: string): Promise<AccuracyMetricsResponse> {
+  const url = siteId ? `${API_BASE}/metrics/accuracy?siteId=${encodeURIComponent(siteId)}` : `${API_BASE}/metrics/accuracy`;
+  const res = await apiFetch(url);
+  if (!res.ok) throw new Error('Failed to load accuracy metrics');
+  return res.json();
+}
+
+export async function apiFetchDiscoveredDevices() {
+  const res = await apiFetch(`${API_BASE}/connector/discovered`);
+  if (!res.ok) return { devices: [] };
+  return res.json();
+}
+
+export async function apiListAgentKeys() {
+  const res = await apiFetch(`${API_BASE}/agent/keys`);
+  if (!res.ok) throw new Error('Failed to fetch agent keys');
+  return res.json();
+}
+
+export async function apiCreateAgentKey(deviceFingerprint?: string) {
+  const res = await apiFetch(`${API_BASE}/agent/keys`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceFingerprint: deviceFingerprint || '' }),
+  });
+  if (!res.ok) throw new Error('Failed to generate Edge Agent key');
+  return res.json();
+}
+
+export async function apiRevokeAgentKey(id: string): Promise<boolean> {
+  const res = await apiFetch(`${API_BASE}/agent/keys/${id}`, { method: 'DELETE' });
+  return res.ok;
+}

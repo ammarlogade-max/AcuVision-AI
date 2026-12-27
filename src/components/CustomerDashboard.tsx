@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useState } from 'react';
+import React, { Suspense, lazy, useState, useEffect } from 'react';
 import {
   ShieldAlert,
   Camera as CameraIcon,
@@ -27,6 +27,8 @@ import {
   Trash2,
   Download,
   ShieldCheck,
+  KeyRound,
+  Copy,
 } from 'lucide-react';
 import {
   Alert,
@@ -41,8 +43,13 @@ import { LiveCameraPlayer } from './LiveCameraPlayer.tsx';
 import { subscribeToWebPush } from '../utils/webPush.ts';
 import { speakNotification, AppLanguage, TRANSLATIONS } from '../utils/language.ts';
 import {
+  AccuracyMetricsResponse,
+  apiCreateAgentKey,
   apiCreateCamera,
   apiDeleteCamera,
+  apiFetchAccuracyMetrics,
+  apiListAgentKeys,
+  apiRevokeAgentKey,
   apiSaveCameraZone,
   apiTestWebPush,
   apiUrl,
@@ -131,6 +138,48 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   const [newContactRole, setNewContactRole] = useState('Security Guard');
   const [newContactPhone, setNewContactPhone] = useState('');
 
+  const [accuracyMetrics, setAccuracyMetrics] = useState<AccuracyMetricsResponse | null>(null);
+  const [agentKeys, setAgentKeys] = useState<Array<{ id: string; deviceFingerprint: string; isActive: boolean; createdAt: string; lastUsedAt?: string }>>([]);
+  const [newlyIssuedAgentKey, setNewlyIssuedAgentKey] = useState<string>('');
+  const [isGeneratingKey, setIsGeneratingKey] = useState(false);
+
+  useEffect(() => {
+    apiFetchAccuracyMetrics(sites[0]?.id)
+      .then(setAccuracyMetrics)
+      .catch(() => {});
+  }, [alerts, sites]);
+
+  useEffect(() => {
+    if (activeTab === 'settings') {
+      apiListAgentKeys()
+        .then((rows) => setAgentKeys(Array.isArray(rows) ? rows : []))
+        .catch(() => {});
+    }
+  }, [activeTab]);
+
+  const handleGenerateAgentKey = async () => {
+    setIsGeneratingKey(true);
+    try {
+      const created = await apiCreateAgentKey();
+      setNewlyIssuedAgentKey(created.rawKey || '');
+      const updated = await apiListAgentKeys();
+      setAgentKeys(Array.isArray(updated) ? updated : []);
+      setStatusMessage({ type: 'ok', text: 'New hashed Edge Agent API key issued. Save or download config now.' });
+    } catch (err: any) {
+      setStatusMessage({ type: 'err', text: err?.message || 'Could not create Edge Agent key.' });
+    } finally {
+      setIsGeneratingKey(false);
+    }
+  };
+
+  const handleRevokeAgentKey = async (keyId: string) => {
+    const ok = await apiRevokeAgentKey(keyId);
+    if (ok) {
+      setAgentKeys((prev) => prev.map((k) => (k.id === keyId ? { ...k, isActive: false } : k)));
+      setStatusMessage({ type: 'ok', text: 'Edge Agent key revoked.' });
+    }
+  };
+
   const t = TRANSLATIONS[language];
   const unreviewedCount = alerts.filter((a) => a.status === 'new').length;
   const onlineCameras = cameras.filter((c) => c.status === 'online').length;
@@ -160,7 +209,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   };
 
   const handleEnablePush = async () => {
-    const res = await subscribeToWebPush(sites[0]?.id || 'site-01');
+    const res = await subscribeToWebPush(sites[0]?.id || '');
     if (res.success) {
       await onUpdateNotifications({ webPushEnabled: true });
       setStatusMessage({ type: 'ok', text: 'Browser Web Push notifications enabled and saved.' });
@@ -203,7 +252,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
       resolution: '1280x720',
       fps: 30,
       lastHeartbeat: 'Live Now',
-      siteId: sites[0]?.id || 'site-01',
+      siteId: sites[0]?.id || '',
       zonePoints: [
         { x: 10, y: 15 },
         { x: 90, y: 15 },
@@ -354,6 +403,94 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
               </button>
             </div>
           </div>
+
+          {activeTab === 'overview' && cameras.length === 0 && (
+            <div className="bg-white dark:bg-[#111827] border border-blue-200 dark:border-blue-900/60 rounded-xl p-4 sm:p-5 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                    {language === 'hi' ? 'सेटअप गाइड (3 आसान कदम)' : 'Facility Setup Guide (0 Cameras Paired Yet)'}
+                  </h2>
+                  <p className="text-slate-500 dark:text-slate-400">
+                    Connect a real CCTV camera or test instantly using your device webcam or uploaded surveillance video below.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsConnectorOpen(true)}
+                  className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold"
+                >
+                  Start NVR Onboarding →
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setIsConnectorOpen(true)}
+                  className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#090d16] text-left hover:border-blue-500 transition-colors"
+                >
+                  <div className="font-bold text-slate-900 dark:text-white">1. Pair NVR or Webcam</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">Auto-discover LAN Hikvision/CP Plus channels or use webcam.</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onTabChange('rules')}
+                  className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#090d16] text-left hover:border-blue-500 transition-colors"
+                >
+                  <div className="font-bold text-slate-900 dark:text-white">2. Set Curfew & Polygon Zone</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">Draw cash-counter / entry boundaries and rules.</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsTelegramModalOpen(true)}
+                  className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#090d16] text-left hover:border-blue-500 transition-colors"
+                >
+                  <div className="font-bold text-slate-900 dark:text-white">3. Enable Telegram + Push</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">Get free instant JPEG photo alerts when threats trigger.</div>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Measured AI Reliability & Telemetry Strip */}
+          {accuracyMetrics && (
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="p-3 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl">
+                <div className="text-[11px] text-slate-500">Verified AI Precision</div>
+                <div className="text-base font-bold font-mono text-slate-900 dark:text-white mt-0.5">
+                  {accuracyMetrics.precisionPct !== null ? `${accuracyMetrics.precisionPct}%` : 'Awaiting triage'}
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  {accuracyMetrics.realCount} real / {accuracyMetrics.triagedTotal} verified
+                </div>
+              </div>
+              <div className="p-3 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl">
+                <div className="text-[11px] text-slate-500">False Alarm Rate</div>
+                <div className="text-base font-bold font-mono text-slate-900 dark:text-white mt-0.5">
+                  {accuracyMetrics.falseAlarmRatePct !== null ? `${accuracyMetrics.falseAlarmRatePct}%` : '0.0%'}
+                </div>
+                <div className="text-[10px] text-slate-500">Auto-tunes sensitivity on feedback</div>
+              </div>
+              <div className="p-3 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl">
+                <div className="text-[11px] text-slate-500">Avg Inference Latency</div>
+                <div className="text-base font-bold font-mono text-slate-900 dark:text-white mt-0.5">
+                  {accuracyMetrics.engine?.avgInferenceLatencyMs ? `${accuracyMetrics.engine.avgInferenceLatencyMs} ms` : 'Ready'}
+                </div>
+                <div className="text-[10px] text-slate-500 truncate">
+                  {accuracyMetrics.engine?.lastModelUsed || 'gemini-3.5-flash-lite'}
+                </div>
+              </div>
+              <div className="p-3 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl">
+                <div className="text-[11px] text-slate-500">Edge Agent Status</div>
+                <div className="text-base font-bold text-slate-900 dark:text-white mt-0.5 truncate">
+                  {sites[0]?.lastAgentHeartbeat || 'Standby'}
+                </div>
+                <div className="text-[10px] text-slate-500 font-mono truncate">
+                  {sites[0]?.id || 'Isolated Tenant'}
+                </div>
+              </div>
+            </div>
+          )}
 
           {activeTab === 'overview' && cameras.length > 0 && (
             <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-none">
@@ -883,22 +1020,89 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
               </div>
             </div>
 
-            {/* On-Site Python Edge Agent */}
+            {/* On-Site Python Edge Agent & API Keys */}
             <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 space-y-3">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <Download className="w-4 h-4 text-emerald-500" />
-                <span>On-Site Edge Agent (For Local Wi-Fi DVRs)</span>
-              </h3>
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Download className="w-4 h-4 text-emerald-500" />
+                  <span>On-Site Edge Agent & API Keys</span>
+                </h3>
+                <button
+                  type="button"
+                  onClick={handleGenerateAgentKey}
+                  disabled={isGeneratingKey}
+                  className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-800 hover:bg-slate-700 text-white font-semibold inline-flex items-center gap-1.5 text-[11px]"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>{isGeneratingKey ? 'Issuing...' : 'Issue Agent Key'}</span>
+                </button>
+              </div>
               <p className="text-slate-500 dark:text-slate-400">
-                For private shop DVRs (<code className="font-mono">192.168.x.x</code>) without router port forwarding, run our Python Edge Agent on any local Windows/Linux PC.
+                For private shop DVRs (<code className="font-mono">192.168.x.x</code>), issue a scoped <code className="font-mono">X-Agent-Key</code> and run our Edge Agent to relay live streams & verified alerts outbound.
               </p>
+
+              {newlyIssuedAgentKey && (
+                <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 space-y-1.5">
+                  <div className="font-bold text-amber-900 dark:text-amber-200 text-[11px]">
+                    New Agent Key (shown once — stored SHA-256 hashed on server):
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <code className="font-mono text-[11px] break-all text-slate-900 dark:text-slate-100">
+                      {newlyIssuedAgentKey}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(newlyIssuedAgentKey);
+                        setStatusMessage({ type: 'ok', text: 'Copied Edge Agent key.' });
+                      }}
+                      className="px-2.5 py-1 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-semibold text-[11px] flex items-center gap-1 shrink-0"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>Copy</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {agentKeys.length > 0 && (
+                <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
+                  {agentKeys.map((k) => (
+                    <div key={k.id} className="px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                      <div className="font-mono truncate">
+                        <span className="font-bold text-slate-900 dark:text-white">{k.id}</span> ·{' '}
+                        <span className={k.isActive ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'}>
+                          {k.isActive ? 'Active' : 'Revoked'}
+                        </span>
+                      </div>
+                      {k.isActive && (
+                        <button
+                          type="button"
+                          onClick={() => handleRevokeAgentKey(k.id)}
+                          className="text-rose-600 dark:text-rose-400 hover:underline font-semibold"
+                        >
+                          Revoke
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <button
                 type="button"
-                onClick={() => downloadPhase1Zip()}
+                onClick={() =>
+                  void downloadPhase1Zip({
+                    siteId: sites[0]?.id,
+                    activationCode: sites[0]?.activationCode,
+                    agentApiKey: newlyIssuedAgentKey || undefined,
+                    cameras: cameras.map((c) => ({ id: c.id, name: c.name })),
+                  })
+                }
                 className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold inline-flex items-center gap-1.5"
               >
                 <Download className="w-4 h-4" />
-                <span>Download Edge Agent Package (.zip)</span>
+                <span>Download Pre-Configured Edge Agent (.zip)</span>
               </button>
             </div>
           </div>
@@ -1049,6 +1253,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
             isOpen={isConnectorOpen}
             onClose={() => setIsConnectorOpen(false)}
             onCamerasAdded={(cams) => cams.forEach((c) => onAddCamera(c))}
+            siteId={sites[0]?.id}
             language={language}
           />
         )}

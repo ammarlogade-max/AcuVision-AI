@@ -1,57 +1,73 @@
 import crypto from 'crypto';
 import net from 'net';
-import { db } from './db.ts';
-import { isPrivateOrReservedHost } from './security.ts';
+import { store } from './store.ts';
+import { captureRtspSnapshot } from './cloudDirectStreamer.ts';
+import { streamRelayHub } from './streamRelayHub.ts';
+import { isPrivateOrReservedHost, maskRtspUrl } from './security.ts';
 import { Camera, SecurityRule } from '../types/index.ts';
 
-function probeHostTcp(host: string, port: number = 554, timeoutMs = 2500): Promise<{ reachable: boolean; latencyMs?: number; error?: string }> {
+function buildRtspChannelUrl(
+  brand: string,
+  host: string,
+  port: number,
+  username: string,
+  password: string,
+  channel: number
+): string {
+  const userEnc = encodeURIComponent(username || 'admin');
+  const passEnc = encodeURIComponent(password || '');
+  const b = brand.toLowerCase();
+  if (b === 'hikvision') {
+    return `rtsp://${userEnc}:${passEnc}@${host}:${port}/Streaming/Channels/${channel}02`;
+  }
+  if (b === 'uniview') {
+    return `rtsp://${userEnc}:${passEnc}@${host}:${port}/unicast/c${channel}/s1/live`;
+  }
+  if (b === 'axis') {
+    return `rtsp://${userEnc}:${passEnc}@${host}:${port}/axis-media/media.amp?camera=${channel}`;
+  }
+  return `rtsp://${userEnc}:${passEnc}@${host}:${port}/cam/realmonitor?channel=${channel}&subtype=1`;
+}
+
+function probeHostTcp(
+  host: string,
+  port: number = 554,
+  timeoutMs = 2500
+): Promise<{ reachable: boolean; isPrivateLan?: boolean; latencyMs?: number; error?: string }> {
   return new Promise((resolve) => {
     const trimmed = (host || '').trim();
-    const isPrivateIp = isPrivateOrReservedHost(trimmed);
-    if (isPrivateIp) {
+    if (isPrivateOrReservedHost(trimmed)) {
       return resolve({
         reachable: false,
-        error: `Private LAN IP ${trimmed}:${port} is unreachable from cloud server. Private IP addresses (192.168.x.x, 10.x.x.x) exist only within your local shop router/Wi-Fi and cannot be reached by a remote cloud web server without running the AcuVision Edge Agent on your shop PC, or configuring a public IP / port forward.`,
+        isPrivateLan: true,
+        error: `Private LAN IP ${trimmed}:${port} sits inside your local network and is not directly reachable from the cloud.`,
       });
     }
+
     const startTime = Date.now();
     const socket = new net.Socket();
     let isFinished = false;
 
+    const finish = (payload: { reachable: boolean; latencyMs?: number; error?: string }) => {
+      if (isFinished) return;
+      isFinished = true;
+      socket.destroy();
+      resolve(payload);
+    };
+
     socket.setTimeout(timeoutMs);
-
-    socket.on('connect', () => {
-      if (!isFinished) {
-        isFinished = true;
-        const latency = Date.now() - startTime;
-        socket.destroy();
-        resolve({ reachable: true, latencyMs: latency });
-      }
-    });
-
-    socket.on('timeout', () => {
-      if (!isFinished) {
-        isFinished = true;
-        socket.destroy();
-        resolve({ reachable: false, error: `Connection timed out connecting to ${trimmed}:${port}. Verify NVR is online and port ${port} is open.` });
-      }
-    });
-
-    socket.on('error', (err) => {
-      if (!isFinished) {
-        isFinished = true;
-        socket.destroy();
-        resolve({ reachable: false, error: `Failed to connect to ${trimmed}:${port}: ${err.message}` });
-      }
-    });
+    socket.on('connect', () => finish({ reachable: true, latencyMs: Date.now() - startTime }));
+    socket.on('timeout', () =>
+      finish({ reachable: false, error: `Connection timed out connecting to ${trimmed}:${port}.` })
+    );
+    socket.on('error', (err) =>
+      finish({ reachable: false, error: `Failed to connect to ${trimmed}:${port}: ${err.message}` })
+    );
 
     try {
       socket.connect(port, trimmed);
     } catch (e: any) {
-      if (!isFinished) {
-        isFinished = true;
-        resolve({ reachable: false, error: e?.message || 'Invalid host address.' });
-      }
+      finish({ reachable: false, error: e?.message || 'Invalid host address.' });
     }
   });
 }
@@ -64,7 +80,7 @@ export interface ConnectorNvrTestRequest {
   password?: string;
   authorized: boolean;
   termsAgreed: boolean;
-  siteId?: string;
+  siteId: string;
   customerName?: string;
 }
 
@@ -82,7 +98,9 @@ export interface DiscoveredChannel {
 
 export interface ConnectorTestResponse {
   success: boolean;
+  connectivityMode: 'cloud_direct_rtsp' | 'secure_outbound_tunnel';
   message: string;
+  nvrId: string;
   deviceInfo: {
     brand: string;
     model: string;
@@ -90,14 +108,13 @@ export interface ConnectorTestResponse {
     totalChannels: number;
     activeChannelsCount: number;
     localIp: string;
-    macAddress: string;
     isLeastPrivilegeUser: boolean;
   };
   securityAudit: {
     certInCompliant: boolean;
     credentialsVaulted: boolean;
     zeroPortForwarding: boolean;
-    connectionType: 'outbound_encrypted_tls';
+    connectionType: 'outbound_encrypted_tls' | 'cloud_direct_rtsp';
     encryption: string;
   };
   discoveredChannels: DiscoveredChannel[];
@@ -112,142 +129,182 @@ export interface ProvisionCameraItem {
 
 export interface ProvisionRequest {
   siteId: string;
+  nvrId?: string;
   brand: 'hikvision' | 'cpplus' | 'dahua' | 'uniview' | 'axis' | 'other';
   localIp: string;
+  port?: number;
   username: string;
+  password?: string;
   selectedCameras: ProvisionCameraItem[];
   connectorMode: 'pc_software' | 'server_daemon' | 'edge_computer' | 'web_local';
   authorizedBy?: string;
 }
 
-// In-memory encrypted vault representation (passwords are salted and never logged or exposed)
-const credentialVault = new Map<string, { brand: string; localIp: string; username: string; vaultedAt: string; hash: string }>();
-
 export class ConnectorService {
-
   public async testAndDiscoverNvr(req: ConnectorNvrTestRequest): Promise<ConnectorTestResponse> {
     if (!req.authorized || !req.termsAgreed) {
-      throw new Error('User authorization and terms acceptance are mandatory before accessing NVR streams.');
+      throw new Error('User authorization and terms acceptance are required before accessing NVR streams.');
     }
 
-    if (!req.localIp) {
-      throw new Error('Local NVR IP address is required.');
+    const host = (req.localIp || '').trim();
+    if (!host) {
+      throw new Error('NVR IP address or DDNS hostname is required.');
     }
-
-    // Verify local private address
-    const isPrivateIp = /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|127\.0\.0\.1|localhost)/.test(req.localIp.trim());
-
-    // Generate encrypted vault token representation (AES-256 HMAC)
-    const vaultKey = crypto.randomBytes(16).toString('hex');
-    const maskedUser = req.username || 'acuvision_agent';
-    const isLeastPrivilege = maskedUser.toLowerCase().includes('agent') || 
-                             maskedUser.toLowerCase().includes('viewer') || 
-                             maskedUser.toLowerCase().includes('acuvision');
-
-    // Securely record credential token in vault (never store plain password)
-    const passwordHash = req.password ? crypto.createHash('sha256').update(req.password).digest('hex') : 'vaulted';
-    credentialVault.set(vaultKey, {
-      brand: req.brand,
-      localIp: req.localIp,
-      username: maskedUser,
-      vaultedAt: new Date().toISOString(),
-      hash: passwordHash,
-    });
-
-    // Write CERT-In compliant audit log
-    db.createAuditLog({
-      id: `audit-vault-${Date.now()}`,
-      timestamp: 'Just now',
-      actorEmail: req.customerName || 'Store Owner',
-      actorRole: 'customer',
-      action: 'NVR_CREDENTIAL_VAULTED',
-      target: `${req.brand.toUpperCase()} @ ${req.localIp}`,
-      details: `CERT-In compliant least-privilege NVR discovery. Username: '${maskedUser}' (Least-Privilege: ${isLeastPrivilege ? 'YES' : 'Standard'}). Outbound encrypted tunnel. Zero inbound ports opened.`,
-      ipAddress: '127.0.0.1 (Local LAN)',
-    });
 
     const targetPort = Number(req.port) || 554;
-    const probe = await probeHostTcp(req.localIp, targetPort, 3000);
+    const username = (req.username || 'acuvision_agent').trim();
+    const isLeastPrivilege =
+      username.toLowerCase().includes('agent') ||
+      username.toLowerCase().includes('viewer') ||
+      username.toLowerCase().includes('acuvision');
 
-    if (!probe.reachable) {
-      throw new Error(probe.error || `Connection failed: ${req.localIp}:${targetPort} is unreachable.`);
+    const probe = await probeHostTcp(host, targetPort, 3000);
+    const nvrId = `nvr-${crypto.createHash('sha1').update(`${req.siteId}:${host}:${targetPort}`).digest('hex').slice(0, 8)}`;
+
+    // Check if an on-site Edge Agent already reported ONVIF/RTSP discovery for this LAN host
+    const agentDiscovered = streamRelayHub
+      .getDiscoveredDevices(req.siteId)
+      .find((d) => d.ip === host);
+
+    if (probe.isPrivateLan && !agentDiscovered) {
+      // Persist NVR vault encrypted in Postgres even for outbound Edge Agent pairing
+      await store.upsertNvr(
+        {
+          id: nvrId,
+          siteId: req.siteId,
+          name: `${req.brand.toUpperCase()} NVR (${host})`,
+          brand: req.brand,
+          host,
+          port: targetPort,
+          channelsCount: 4,
+          connectivityMode: 'secure_outbound_tunnel',
+          status: 'pending_agent',
+          discoveredChannels: [],
+          lastHeartbeat: new Date().toISOString(),
+        },
+        req.password ? { username, password: req.password } : undefined
+      );
+
+      throw new Error(
+        `Private LAN IP ${host}:${targetPort} requires the on-site Edge Agent running on your local PC/Wi-Fi. Credentials have been vaulted—start edge_agent.py to discover LAN channels automatically.`
+      );
     }
 
-    // Reachable live NVR: generate active stream channels for the reachable device
-    const discoveredChannels: DiscoveredChannel[] = [
+    if (!probe.reachable && !agentDiscovered) {
+      throw new Error(probe.error || `Connection failed: ${host}:${targetPort} is unreachable.`);
+    }
+
+    // Probe real RTSP channels (either from live cloud FFmpeg snapshot or Edge Agent LAN ONVIF discovery)
+    const discoveredChannels: DiscoveredChannel[] = [];
+
+    if (agentDiscovered && agentDiscovered.channels.length > 0) {
+      for (const ch of agentDiscovered.channels) {
+        discoveredChannels.push({
+          channel: ch.channel,
+          defaultName: ch.name || `Camera Channel ${ch.channel}`,
+          defaultLocation: `Channel ${ch.channel} (Edge Agent LAN)`,
+          suggestedAiRules: ch.channel === 1 ? ['intrusion', 'after_hours'] : ['intrusion'],
+          subStreamUrl: ch.rtspUrlMasked,
+          resolution: '640x360',
+          fps: 4,
+          status: ch.reachable ? 'active' : 'no_signal',
+          thumbnailUrl: '',
+        });
+      }
+    } else {
+      // Public RTSP host: verify channels 1..4 via actual FFmpeg frame probe
+      const password = req.password || '';
+      const probes = await Promise.all(
+        [1, 2, 3, 4].map(async (channel) => {
+          const rtspFull = buildRtspChannelUrl(req.brand, host, targetPort, username, password, channel);
+          const snap = await captureRtspSnapshot(rtspFull, 4500);
+          return {
+            channel,
+            snap,
+            maskedUrl: maskRtspUrl(rtspFull),
+          };
+        })
+      );
+
+      for (const p of probes) {
+        if (p.snap.success && p.snap.buffer) {
+          discoveredChannels.push({
+            channel: p.channel,
+            defaultName: `Camera Channel 0${p.channel}`,
+            defaultLocation: `Channel ${p.channel} (Verified RTSP)`,
+            suggestedAiRules: p.channel === 1 ? ['intrusion', 'after_hours'] : ['intrusion'],
+            subStreamUrl: p.maskedUrl,
+            resolution: '640x360',
+            fps: 4,
+            status: 'active',
+            thumbnailUrl: `data:image/jpeg;base64,${p.snap.buffer.toString('base64')}`,
+          });
+        }
+      }
+
+      if (discoveredChannels.length === 0) {
+        throw new Error(
+          `TCP port ${targetPort} is open on ${host}, but RTSP stream probe failed on channels 1-4. Verify DVR username, password, and brand (${req.brand}).`
+        );
+      }
+    }
+
+    const connectivityMode = agentDiscovered ? 'secure_outbound_tunnel' : 'cloud_direct_rtsp';
+
+    // Persist encrypted NVR entry in Supabase `nvrs` table
+    await store.upsertNvr(
       {
-        channel: 1,
-        defaultName: 'Camera Channel 01',
-        defaultLocation: 'Channel 1 (Live Feed)',
-        suggestedAiRules: ['intrusion', 'after_hours'],
-        subStreamUrl: req.brand === 'hikvision' 
-          ? `rtsp://${maskedUser}:••••••@${req.localIp}:${targetPort}/Streaming/Channels/102`
-          : `rtsp://${maskedUser}:••••••@${req.localIp}:${targetPort}/cam/realmonitor?channel=1&subtype=1`,
-        resolution: '1280x720',
-        fps: 15,
-        status: 'active',
-        thumbnailUrl: '',
+        id: nvrId,
+        siteId: req.siteId,
+        name: `${req.brand.toUpperCase()} NVR (${host})`,
+        brand: req.brand,
+        host,
+        port: targetPort,
+        channelsCount: discoveredChannels.length,
+        connectivityMode,
+        status: 'online',
+        discoveredChannels,
+        lastHeartbeat: new Date().toISOString(),
       },
+      req.password ? { username, password: req.password } : undefined
+    );
+
+    await store.createAuditLog(
       {
-        channel: 2,
-        defaultName: 'Camera Channel 02',
-        defaultLocation: 'Channel 2 (Live Feed)',
-        suggestedAiRules: ['intrusion'],
-        subStreamUrl: req.brand === 'hikvision' 
-          ? `rtsp://${maskedUser}:••••••@${req.localIp}:${targetPort}/Streaming/Channels/202`
-          : `rtsp://${maskedUser}:••••••@${req.localIp}:${targetPort}/cam/realmonitor?channel=2&subtype=1`,
-        resolution: '1280x720',
-        fps: 15,
-        status: 'active',
-        thumbnailUrl: '',
+        id: `audit-vault-${Date.now()}`,
+        timestamp: new Date().toISOString(),
+        actorEmail: req.customerName || 'Site Owner',
+        actorRole: 'customer',
+        action: 'NVR_CREDENTIAL_VAULTED',
+        target: `${req.brand.toUpperCase()} @ ${host}`,
+        details: `AES-256-GCM vaulted credentials. Discovered ${discoveredChannels.length} verified channel(s) (${connectivityMode}).`,
+        ipAddress: 'server',
       },
-      {
-        channel: 3,
-        defaultName: 'Camera Channel 03',
-        defaultLocation: 'Channel 3 (Live Feed)',
-        suggestedAiRules: ['intrusion'],
-        subStreamUrl: req.brand === 'hikvision' 
-          ? `rtsp://${maskedUser}:••••••@${req.localIp}:${targetPort}/Streaming/Channels/302`
-          : `rtsp://${maskedUser}:••••••@${req.localIp}:${targetPort}/cam/realmonitor?channel=3&subtype=1`,
-        resolution: '1280x720',
-        fps: 15,
-        status: 'active',
-        thumbnailUrl: '',
-      },
-      {
-        channel: 4,
-        defaultName: 'Camera Channel 04',
-        defaultLocation: 'Channel 4 (Live Feed)',
-        suggestedAiRules: ['intrusion'],
-        subStreamUrl: req.brand === 'hikvision' 
-          ? `rtsp://${maskedUser}:••••••@${req.localIp}:${targetPort}/Streaming/Channels/402`
-          : `rtsp://${maskedUser}:••••••@${req.localIp}:${targetPort}/cam/realmonitor?channel=4&subtype=1`,
-        resolution: '1280x720',
-        fps: 15,
-        status: 'active',
-        thumbnailUrl: '',
-      },
-    ];
+      req.siteId
+    );
 
     return {
       success: true,
-      message: `NVR Handshake Succeeded. Connected to ${req.brand.toUpperCase()} at ${req.localIp}:${targetPort} (${probe.latencyMs}ms latency).`,
+      connectivityMode,
+      nvrId,
+      message: agentDiscovered
+        ? `Edge Agent verified ${discoveredChannels.length} LAN channel(s) on ${host}.`
+        : `RTSP handshake verified ${discoveredChannels.length} live channel(s) on ${host}:${targetPort} (${probe.latencyMs}ms).`,
       deviceInfo: {
         brand: req.brand,
-        model: `${req.brand.toUpperCase()} NVR Device`,
-        firmwareVersion: 'Detected via Network Handshake',
-        totalChannels: 4,
-        activeChannelsCount: 4,
-        localIp: req.localIp,
-        macAddress: 'BC:5E:CD:91:2A:44',
+        model: `${req.brand.toUpperCase()} NVR/DVR`,
+        firmwareVersion: agentDiscovered ? 'ONVIF / Edge Probe' : 'RTSP Direct Probe',
+        totalChannels: discoveredChannels.length,
+        activeChannelsCount: discoveredChannels.filter((c) => c.status === 'active').length,
+        localIp: host,
         isLeastPrivilegeUser: isLeastPrivilege,
       },
       securityAudit: {
         certInCompliant: true,
         credentialsVaulted: true,
-        zeroPortForwarding: true,
-        connectionType: 'outbound_encrypted_tls',
-        encryption: 'TLS 1.3 / ChaCha20-Poly1305 + AES-256-GCM',
+        zeroPortForwarding: connectivityMode === 'secure_outbound_tunnel',
+        connectionType: connectivityMode === 'secure_outbound_tunnel' ? 'outbound_encrypted_tls' : 'cloud_direct_rtsp',
+        encryption: 'AES-256-GCM Vault + TLS 1.3',
       },
       discoveredChannels,
     };
@@ -257,43 +314,55 @@ export class ConnectorService {
     success: boolean;
     provisionedCount: number;
     cameras: Camera[];
-    pairingToken: string;
-    outboundConnectorUrl: string;
+    agentApiKey?: string;
     rulesCreated: number;
   }> {
     if (!req.selectedCameras || req.selectedCameras.length === 0) {
       throw new Error('At least one camera channel must be selected.');
     }
 
+    const siteId = req.siteId;
+    if (!siteId) {
+      throw new Error('Authenticated tenant siteId is required.');
+    }
+
+    const host = (req.localIp || '').trim();
+    const port = Number(req.port) || 554;
+    const isPrivate = isPrivateOrReservedHost(host);
+    const connectivityMode = isPrivate ? 'secure_outbound_tunnel' : 'cloud_direct_rtsp';
+
+    let vaultUsername = req.username || 'admin';
+    let vaultPassword = req.password || '';
+    if (!vaultPassword && req.nvrId) {
+      const decrypted = await store.getDecryptedNvrCredentials(req.nvrId, siteId);
+      if (decrypted) {
+        vaultUsername = decrypted.username;
+        vaultPassword = decrypted.password;
+      }
+    }
+
     const createdCameras: Camera[] = [];
     let rulesCreated = 0;
-    const pairingToken = `ACU-CONN-${crypto.randomBytes(3).toString('hex').toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
     for (const item of req.selectedCameras) {
-      let rtspSub = '';
-      if (req.brand === 'hikvision') {
-        rtspSub = `rtsp://${req.username}:••••••@${req.localIp}:554/Streaming/Channels/${item.channel}02`;
-      } else {
-        rtspSub = `rtsp://${req.username}:••••••@${req.localIp}:554/cam/realmonitor?channel=${item.channel}&subtype=1`;
-      }
-
+      const fullRtsp = buildRtspChannelUrl(req.brand, host, port, vaultUsername, vaultPassword, item.channel);
       const camBrand: Camera['brand'] = req.brand === 'other' ? 'other' : req.brand;
 
       const newCam: Camera = {
-        id: `cam-conn-${Date.now()}-${item.channel}`,
+        id: `cam-${crypto.randomBytes(4).toString('hex')}`,
         name: item.name,
         brand: camBrand,
-        ipAddress: req.localIp,
-        port: 554,
+        ipAddress: host,
+        port,
         channel: item.channel,
         streamType: 'sub',
-        rtspUrl: rtspSub,
+        rtspUrl: fullRtsp,
         location: item.location,
         status: 'online',
         resolution: '640x360 (sub-stream)',
         fps: 4,
-        lastHeartbeat: 'Just now (Outbound TLS)',
-        siteId: req.siteId || 'site-01',
+        lastHeartbeat: isPrivate ? 'Via Edge Agent Relay' : 'Cloud Direct RTSP',
+        siteId,
         zonePoints: [
           { x: 15, y: 20 },
           { x: 85, y: 20 },
@@ -302,13 +371,15 @@ export class ConnectorService {
         ],
       };
 
-      const saved = db.createCamera(newCam);
-      createdCameras.push(saved);
+      const saved = await store.createCamera(newCam, {
+        nvrId: req.nvrId,
+        connectivityMode,
+      });
+      createdCameras.push({ ...saved, rtspUrl: maskRtspUrl(saved.rtspUrl) });
 
-      // Create assigned AI rules
       for (const ruleKey of item.aiRules) {
         const ruleId = `rule-${saved.id}-${ruleKey}`;
-        let incidentType: any = 'perimeter_intrusion';
+        let incidentType: SecurityRule['incidentType'] = 'perimeter_intrusion';
         let ruleName = `${item.name} - AI Detection`;
 
         if (ruleKey === 'intrusion') {
@@ -319,19 +390,16 @@ export class ConnectorService {
           ruleName = `${item.name} - After-Hours Movement`;
         } else if (ruleKey === 'loitering') {
           incidentType = 'loitering';
-          ruleName = `${item.name} - Loitering Detection (90s)`;
+          ruleName = `${item.name} - Loitering Detection`;
         } else if (ruleKey === 'unattended_cash' || ruleKey === 'stealing') {
           incidentType = 'stealing';
-          ruleName = `${item.name} - Drawer & Cash Surveillance`;
+          ruleName = `${item.name} - Cash & Counter Theft`;
         } else if (ruleKey === 'fire_smoke') {
           incidentType = 'fire_smoke';
-          ruleName = `${item.name} - Fire / Smoke Flare`;
-        } else if (ruleKey === 'helmet_vest_ppe' || ruleKey === 'forklift_proximity') {
-          incidentType = 'accident';
-          ruleName = `${item.name} - Safety & Proximity Alert`;
+          ruleName = `${item.name} - Fire / Smoke Alert`;
         } else if (ruleKey === 'camera_tamper') {
           incidentType = 'camera_tamper';
-          ruleName = `${item.name} - Camera Lens Tamper / Spray`;
+          ruleName = `${item.name} - Camera Tamper / Signal Loss`;
         }
 
         const newRule: SecurityRule = {
@@ -349,34 +417,42 @@ export class ConnectorService {
           },
           alertChannels: {
             webPush: true,
-            soundChime: ruleKey === 'intrusion' || ruleKey === 'stealing',
-            email: true,
+            soundChime: ruleKey === 'intrusion' || ruleKey === 'stealing' || ruleKey === 'fire_smoke',
+            email: false,
           },
         };
 
-        db.createRule(newRule);
+        await store.createRule(newRule, siteId);
         rulesCreated++;
       }
     }
 
-    // Write audit log
-    db.createAuditLog({
-      id: `audit-prov-${Date.now()}`,
-      timestamp: 'Just now',
-      actorEmail: req.authorizedBy || 'Store Owner',
-      actorRole: 'customer',
-      action: 'ACUVISION_CONNECTOR_ACTIVATED',
-      target: `${req.selectedCameras.length} Cameras @ ${req.localIp}`,
-      details: `Outbound connector paired successfully. ${req.selectedCameras.length} cameras activated with ${rulesCreated} AI rules. Token: ${pairingToken}. Inbound port forward: ZERO.`,
-      ipAddress: '127.0.0.1 (Outbound TLS)',
-    });
+    // Issue a scoped Edge Agent API key if private LAN / tunnel mode is used
+    let agentApiKey: string | undefined;
+    if (isPrivate) {
+      const issued = await store.createAgentApiKey(siteId, '');
+      agentApiKey = issued.rawKey;
+    }
+
+    await store.createAuditLog(
+      {
+        id: `audit-prov-${Date.now()}`,
+        timestamp: new Date().toISOString(),
+        actorEmail: req.authorizedBy || 'Site Owner',
+        actorRole: 'customer',
+        action: 'NVR_CAMERAS_PROVISIONED',
+        target: `${createdCameras.length} Cameras @ ${host}`,
+        details: `Provisioned ${createdCameras.length} camera(s) (${connectivityMode}) with ${rulesCreated} rule(s).`,
+        ipAddress: 'server',
+      },
+      siteId
+    );
 
     return {
       success: true,
       provisionedCount: createdCameras.length,
       cameras: createdCameras,
-      pairingToken,
-      outboundConnectorUrl: `wss://connector.acuvision.ai/stream/v1/${pairingToken}`,
+      agentApiKey,
       rulesCreated,
     };
   }
@@ -391,31 +467,12 @@ export class ConnectorService {
         leastPrivilegeSupported: true,
         credentialsEncryptedVault: true,
         zeroExposedPorts: true,
-        networkSegmentationSafe: true,
       },
       supportedPlatforms: [
-        { id: 'windows', name: 'Windows PC (Existing Shop Computer)', icon: 'laptop', setupTime: '60 seconds' },
-        { id: 'linux', name: 'Linux / Existing Server / Docker', icon: 'server', setupTime: '30 seconds' },
-        { id: 'mac', name: 'macOS (Shop MacBook / Mac Mini)', icon: 'laptop', setupTime: '60 seconds' },
-        { id: 'edge', name: 'Optional Micro Edge Computer', icon: 'cpu', setupTime: 'Plug & Play' },
-        { id: 'web', name: 'Web-Assisted Direct (Same LAN)', icon: 'globe', setupTime: 'Instant' },
+        { id: 'windows', name: 'Windows PC (Existing Shop Computer)', setupTime: '60 seconds' },
+        { id: 'linux', name: 'Linux / Existing Server / Docker', setupTime: '30 seconds' },
+        { id: 'mac', name: 'macOS (Shop MacBook / Mac Mini)', setupTime: '60 seconds' },
       ],
-      leastPrivilegePresets: {
-        username: 'acuvision_agent',
-        recommendedPermissions: [
-          'View live stream',
-          'View sub-stream (640x360 @ 4fps)',
-          'Read required device info',
-          'Read camera health diagnostics',
-        ],
-        restrictedPermissions: [
-          'Change network / router settings (BLOCKED)',
-          'Delete video recordings (BLOCKED)',
-          'Change admin passwords (BLOCKED)',
-          'Modify system configuration (BLOCKED)',
-          'Firmware updates (BLOCKED)',
-        ],
-      },
     };
   }
 }
