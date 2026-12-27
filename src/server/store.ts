@@ -12,6 +12,7 @@ import {
 } from '../types/index.ts';
 import { db, SuspectRecord, UserAccount, VehicleRecord } from './db.ts';
 import { PushSubscriptionRecord } from './notifications.ts';
+import { hashPassword, verifyPassword } from './security.ts';
 
 const SUPABASE_URL = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
 const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
@@ -196,13 +197,126 @@ class UnifiedStore {
     return db.saveSnapshotToDisk(alertId, b64Uri);
   }
 
-  // --- Users (local fallback) ---
+  // --- Users & Supabase Auth ---
   public findUserByEmail(email: string): UserAccount | undefined {
     return db.findUserByEmail(email);
   }
 
   public findUserById(id: string): UserAccount | undefined {
     return db.findUserById(id);
+  }
+
+  public async authenticateUser(
+    email: string,
+    password: string
+  ): Promise<{ id: string; email: string; name: string; role: UserRole; siteId?: string; phone?: string } | null> {
+    const normalized = email.trim().toLowerCase();
+
+    if (supabaseAdmin) {
+      try {
+        const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: SUPABASE_SERVICE_ROLE_KEY,
+          },
+          body: JSON.stringify({ email: normalized, password }),
+        });
+        if (res.ok) {
+          const authData: any = await res.json();
+          const u = authData?.user;
+          if (u?.id) {
+            const { data: profile } = await supabaseAdmin
+              .from('profiles')
+              .select('*')
+              .eq('id', u.id)
+              .maybeSingle();
+            const role = (u.app_metadata?.role || profile?.role || 'customer') as UserRole;
+            const siteId = (u.app_metadata?.site_id || profile?.site_id || 'site-01') as string;
+            const name = profile?.full_name || u.user_metadata?.full_name || normalized.split('@')[0];
+            return { id: u.id, email: u.email || normalized, name, role, siteId, phone: profile?.phone };
+          }
+        }
+      } catch (err) {
+        console.warn('[Store] Supabase password sign-in check error:', err);
+      }
+    }
+
+    const localUser = db.findUserByEmail(normalized);
+    if (localUser && verifyPassword(password, localUser.password)) {
+      return {
+        id: localUser.id,
+        email: localUser.email,
+        name: localUser.name,
+        role: localUser.role,
+        siteId: localUser.siteId,
+        phone: localUser.phone,
+      };
+    }
+    return null;
+  }
+
+  public async registerUser(
+    name: string,
+    email: string,
+    password: string
+  ): Promise<{ id: string; email: string; name: string; role: UserRole; siteId?: string }> {
+    const normalized = email.trim().toLowerCase();
+    const displayName = String(name || normalized.split('@')[0]).slice(0, 80);
+
+    if (supabaseAdmin) {
+      const { data: createdAuth, error: authErr } = await supabaseAdmin.auth.admin.createUser({
+        email: normalized,
+        password,
+        email_confirm: true,
+        app_metadata: { role: 'customer', site_id: 'site-01' },
+        user_metadata: { full_name: displayName },
+      });
+
+      if (authErr || !createdAuth?.user) {
+        const msg = authErr?.message || 'Registration failed';
+        if (msg.toLowerCase().includes('already') || msg.toLowerCase().includes('exists')) {
+          const err: any = new Error('An account with this email already exists');
+          err.statusCode = 409;
+          throw err;
+        }
+        throw new Error(msg);
+      }
+
+      const uid = createdAuth.user.id;
+      await supabaseAdmin.from('profiles').upsert({
+        id: uid,
+        email: normalized,
+        full_name: displayName,
+        role: 'customer',
+        site_id: 'site-01',
+      });
+
+      return { id: uid, email: normalized, name: displayName, role: 'customer', siteId: 'site-01' };
+    }
+
+    if (db.findUserByEmail(normalized)) {
+      const err: any = new Error('An account with this email already exists');
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const created = db.createUser({
+      id: `user-${Date.now()}`,
+      email: normalized,
+      password: hashPassword(password),
+      name: displayName,
+      role: 'customer',
+      siteId: 'site-01',
+    });
+
+    return {
+      id: created.id,
+      email: created.email,
+      name: created.name,
+      role: created.role,
+      siteId: created.siteId,
+    };
   }
 
   // --- Alerts ---

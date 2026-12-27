@@ -20,12 +20,10 @@ import { connectorService } from './src/server/connectorService.ts';
 import { notificationDispatcher } from './src/server/notifications.ts';
 import {
   assertValidRtspUrl,
-  hashPassword,
   isPrivateOrReservedHost,
   maskRtspUrl,
   sanitizeSnapshotInput,
   signSessionToken,
-  verifyPassword,
   verifySessionToken,
 } from './src/server/security.ts';
 
@@ -216,8 +214,8 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Email and password are required' });
   }
 
-  const user = store.findUserByEmail(String(email).trim());
-  if (!user || !verifyPassword(password, user.password)) {
+  const user = await store.authenticateUser(String(email), password);
+  if (!user) {
     return res.status(401).json({ error: 'Invalid email or password' });
   }
 
@@ -245,14 +243,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
 
   res.json({
     token: sessionToken,
-    user: {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      role: user.role,
-      siteId: user.siteId,
-      phone: user.phone,
-    },
+    user,
   });
 });
 
@@ -261,38 +252,25 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
   if (!email || !password || typeof password !== 'string' || password.length < 8) {
     return res.status(400).json({ error: 'Valid email and password (min 8 chars) are required' });
   }
-  const normalizedEmail = String(email).trim().toLowerCase();
-  if (store.findUserByEmail(normalizedEmail)) {
-    return res.status(409).json({ error: 'An account with this email already exists' });
-  }
 
-  const created = db.createUser({
-    id: `user-${Date.now()}`,
-    email: normalizedEmail,
-    password: hashPassword(password),
-    name: String(name || normalizedEmail.split('@')[0]).slice(0, 80),
-    role: 'customer',
-    siteId: 'site-01',
-  });
-
-  const sessionToken = signSessionToken({
-    id: created.id,
-    email: created.email,
-    name: created.name,
-    role: created.role,
-    siteId: created.siteId,
-  });
-
-  res.status(201).json({
-    token: sessionToken,
-    user: {
+  try {
+    const created = await store.registerUser(String(name || ''), String(email), password);
+    const sessionToken = signSessionToken({
       id: created.id,
       email: created.email,
       name: created.name,
       role: created.role,
       siteId: created.siteId,
-    },
-  });
+    });
+
+    res.status(201).json({
+      token: sessionToken,
+      user: created,
+    });
+  } catch (err: any) {
+    const status = err?.statusCode === 409 ? 409 : 400;
+    res.status(status).json({ error: err?.message || 'Registration failed' });
+  }
 });
 
 app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
