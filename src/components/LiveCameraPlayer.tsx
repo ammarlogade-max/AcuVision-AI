@@ -72,11 +72,15 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
   const [videoUploadError, setVideoUploadError] = useState<string | null>(null);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
 
-  // Auto patrol state
+  // Auto patrol & 1-pass video scan state
   const [isAutoScanning, setIsAutoScanning] = useState(false);
+  const [isFullScanning, setIsFullScanning] = useState(false);
+  const [fullScanProgress, setFullScanProgress] = useState<string>('');
   const autoScanTimerRef = useRef<NodeJS.Timeout | null>(null);
   const videoScanTimerRef = useRef<NodeJS.Timeout | null>(null);
   const isAnalyzingRef = useRef(false);
+  const prevMotionSampleRef = useRef<Uint8ClampedArray | null>(null);
+  const lastMotionTriggerAtRef = useRef<number>(0);
   const triggerAiDetectionRef = useRef<() => Promise<void>>(async () => {});
 
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -158,7 +162,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
     }
   }, [isAutoScanning, isWebcamActive]);
 
-  // Video playback continuous auto-patrol (throttled to 6.5s, uses ref to avoid stale closures)
+  // Video playback continuous motion-aware auto-patrol (checks motion every 500ms, scans on motion with 4s cooldown)
   useEffect(() => {
     if (isVideoAutoPatrol && feedMode === 'video_upload') {
       const v = uploadedVideoRef.current;
@@ -169,15 +173,46 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
         });
         setIsVideoPlaying(true);
       }
-      const startDelay = setTimeout(() => {
-        triggerAiDetectionRef.current();
-      }, 300);
+
+      prevMotionSampleRef.current = null;
+      lastMotionTriggerAtRef.current = 0;
+
+      const motionCanvas = document.createElement('canvas');
+      motionCanvas.width = 128;
+      motionCanvas.height = 72;
+      const motionCtx = motionCanvas.getContext('2d', { willReadFrequently: true });
+
       const interval = setInterval(() => {
-        triggerAiDetectionRef.current();
-      }, 6500);
+        const video = uploadedVideoRef.current;
+        if (!video || video.readyState < 2 || video.videoWidth === 0 || isAnalyzingRef.current) return;
+        const now = Date.now();
+        if (now - lastMotionTriggerAtRef.current < 4000) return;
+
+        let motionScore = 100;
+        if (motionCtx) {
+          motionCtx.drawImage(video, 0, 0, 128, 72);
+          const frameData = motionCtx.getImageData(0, 0, 128, 72).data;
+          if (prevMotionSampleRef.current) {
+            let diff = 0;
+            let count = 0;
+            for (let i = 0; i < frameData.length; i += 16) {
+              diff += Math.abs(frameData[i] - prevMotionSampleRef.current[i]);
+              count++;
+            }
+            motionScore = count > 0 ? diff / count : 0;
+          }
+          prevMotionSampleRef.current = new Uint8ClampedArray(frameData);
+        }
+
+        // Trigger immediately on motion spike OR heartbeat fallback every 6s
+        if (motionScore > 4.5 || now - lastMotionTriggerAtRef.current >= 6000) {
+          lastMotionTriggerAtRef.current = now;
+          void triggerAiDetectionRef.current();
+        }
+      }, 500);
+
       videoScanTimerRef.current = interval;
       return () => {
-        clearTimeout(startDelay);
         clearInterval(interval);
       };
     } else {
@@ -489,6 +524,192 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
   };
 
   triggerAiDetectionRef.current = triggerAiDetection;
+
+  /**
+   * 1-Pass Full Video Scan:
+   * Steps across the entire uploaded video on an offscreen video element, picks motion-active
+   * keyframes, packs up to 4 frames into a chronological 2x2 storyboard JPEG, and detects in ONE pass.
+   */
+  const runFullVideoOnePassScan = async () => {
+    if (!uploadedVideoUrl || isFullScanning || isAnalyzingRef.current) return;
+    setIsVideoAutoPatrol(false);
+    setIsFullScanning(true);
+    isAnalyzingRef.current = true;
+    setIsAnalyzing(true);
+    setFullScanProgress('Sampling video keyframes...');
+
+    const offVideo = document.createElement('video');
+    offVideo.src = uploadedVideoUrl;
+    offVideo.muted = true;
+    offVideo.playsInline = true;
+    offVideo.preload = 'auto';
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        offVideo.onloadeddata = () => resolve();
+        offVideo.onerror = () => reject(new Error('Could not decode uploaded video.'));
+      });
+
+      const dur = offVideo.duration || 0;
+      if (!dur || offVideo.videoWidth === 0) {
+        throw new Error('Video has invalid duration or unsupported codec.');
+      }
+
+      // Sample up to 8 timestamps evenly across the clip
+      const sampleCount = Math.min(8, Math.max(4, Math.ceil(dur / 2)));
+      const timestamps: number[] = [];
+      for (let i = 0; i < sampleCount; i++) {
+        const t = Math.min(dur - 0.15, (dur * (i + 0.5)) / sampleCount);
+        timestamps.push(Math.max(0, Number(t.toFixed(2))));
+      }
+
+      const panelW = 480;
+      const panelH = 270;
+      const frames: Array<{ timeSec: number; label: string; canvas: HTMLCanvasElement; motionScore: number }> = [];
+      let prevSample: Uint8ClampedArray | null = null;
+
+      for (const ts of timestamps) {
+        await new Promise<void>((resolve) => {
+          const onSeeked = () => {
+            offVideo.removeEventListener('seeked', onSeeked);
+            resolve();
+          };
+          offVideo.addEventListener('seeked', onSeeked);
+          offVideo.currentTime = ts;
+        });
+
+        const c = document.createElement('canvas');
+        c.width = panelW;
+        c.height = panelH;
+        const cctx = c.getContext('2d', { willReadFrequently: true });
+        if (cctx) {
+          cctx.drawImage(offVideo, 0, 0, panelW, panelH);
+          const pixels = cctx.getImageData(0, 0, panelW, panelH).data;
+          let motionScore = 0;
+          if (prevSample) {
+            let diff = 0;
+            let cnt = 0;
+            for (let i = 0; i < pixels.length; i += 64) {
+              diff += Math.abs(pixels[i] - prevSample[i]);
+              cnt++;
+            }
+            motionScore = cnt > 0 ? diff / cnt : 0;
+          }
+          prevSample = new Uint8ClampedArray(pixels);
+          frames.push({ timeSec: ts, label: formatSeconds(ts), canvas: c, motionScore });
+        }
+      }
+
+      // Select top motion-active frames (at least 4, batched 4 per 2x2 storyboard)
+      const selected =
+        frames.length <= 4
+          ? frames
+          : [...frames]
+              .sort((a, b) => b.motionScore - a.motionScore)
+              .slice(0, 4)
+              .sort((a, b) => a.timeSec - b.timeSec);
+
+      setFullScanProgress(`Analyzing ${selected.length} keyframes in 1 AI pass...`);
+
+      const gridCanvas = document.createElement('canvas');
+      gridCanvas.width = panelW * 2;
+      gridCanvas.height = panelH * 2;
+      const gctx = gridCanvas.getContext('2d');
+      if (!gctx) throw new Error('Canvas unavailable');
+
+      gctx.fillStyle = '#090d16';
+      gctx.fillRect(0, 0, gridCanvas.width, gridCanvas.height);
+
+      selected.forEach((f, idx) => {
+        const col = idx % 2;
+        const row = Math.floor(idx / 2);
+        const x = col * panelW;
+        const y = row * panelH;
+        gctx.drawImage(f.canvas, x, y, panelW, panelH);
+        gctx.fillStyle = 'rgba(0,0,0,0.75)';
+        gctx.fillRect(x + 8, y + 8, 68, 22);
+        gctx.fillStyle = '#ffffff';
+        gctx.font = 'bold 13px monospace';
+        gctx.fillText(f.label, x + 16, y + 23);
+      });
+
+      const storyboardBase64 = gridCanvas.toDataURL('image/jpeg', 0.82);
+      const frameLabels = selected.map((f) => f.label);
+
+      const res = await apiFetch('/api/detect-incident', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          image: storyboardBase64,
+          incidentHint: 'auto',
+          frameTimestamps: frameLabels,
+        }),
+      });
+
+      if (!res.ok) {
+        throw new Error(`Detection server returned HTTP ${res.status}`);
+      }
+
+      const data = await res.json();
+      // Omit 2x2 storyboard grid box coordinates when rendering over single jumped frame
+      setLastDetection({ ...data, boundingBoxes: undefined });
+
+      if (data.incidentDetected && data.incidentType !== 'none') {
+        const peakFrame = [...selected].sort((a, b) => b.motionScore - a.motionScore)[0] || selected[0];
+        const peakBase64 = peakFrame.canvas.toDataURL('image/jpeg', 0.85);
+        const incidentTimeStr = `Video @ ${peakFrame.label}`;
+
+        const newAlert: Alert = {
+          id: `alt-${Date.now()}`,
+          cameraId: activeCamera?.id || 'cam-live',
+          cameraName: `Video: ${uploadedVideoName}`,
+          cameraBrand: activeCamera?.brand || 'hikvision',
+          siteId: 'site-01',
+          siteName: 'Monitored Facility',
+          timestamp: incidentTimeStr,
+          incidentType: data.incidentType,
+          severity: data.severity || 'high',
+          status: 'new',
+          confidence: data.confidence || 0.95,
+          summary: data.summary || 'Security incident detected in uploaded video.',
+          details: data.details || `Detected across frames [${frameLabels.join(', ')}].`,
+          suggestedAction: data.suggestedAction || 'Review flagged footage immediately.',
+          snapshotUrl: peakBase64,
+        };
+
+        onAlertTriggered(newAlert);
+
+        const bookmark: VideoTimelineIncident = {
+          id: `bm-${Date.now()}`,
+          timestampSeconds: peakFrame.timeSec,
+          formattedTime: peakFrame.label,
+          incidentType: data.incidentType,
+          severity: data.severity || 'high',
+          summary: data.summary,
+          confidence: data.confidence,
+          snapshotUrl: peakBase64,
+        };
+        setVideoTimelineEvents((prev) => [bookmark, ...prev]);
+        jumpToVideoTime(peakFrame.timeSec);
+      }
+    } catch (err: any) {
+      setLastDetection({
+        incidentDetected: false,
+        incidentType: 'none',
+        confidence: 0,
+        severity: 'low',
+        analysisError: true,
+        summary: '1-Pass video scan encountered an error.',
+        details: err?.message || 'Could not scan video.',
+      });
+    } finally {
+      offVideo.src = '';
+      isAnalyzingRef.current = false;
+      setIsAnalyzing(false);
+      setIsFullScanning(false);
+      setFullScanProgress('');
+    }
+  };
 
   const toggleVideoPlay = () => {
     if (uploadedVideoRef.current) {
@@ -867,7 +1088,7 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
           <div className="absolute inset-0 bg-black/60 backdrop-blur-xs flex flex-col items-center justify-center gap-3 z-30">
             <div className="w-10 h-10 border-3 border-indigo-500 border-t-transparent rounded-full animate-spin" />
             <span className="text-xs font-medium text-indigo-200">
-              AcuVision AI inspecting live camera frame for anomalies...
+              {fullScanProgress || 'AcuVision AI inspecting live camera frame for anomalies...'}
             </span>
           </div>
         )}
@@ -999,16 +1220,18 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
       {/* MOBILE-ONLY DEDICATED TOUCH CONTROLS */}
       <div className="md:hidden p-3 bg-slate-950 border-t border-slate-800 space-y-2.5">
         <button
-          onClick={triggerAiDetection}
-          disabled={isAnalyzing}
+          onClick={feedMode === 'video_upload' ? runFullVideoOnePassScan : triggerAiDetection}
+          disabled={isAnalyzing || isFullScanning}
           className="w-full h-12 flex items-center justify-center gap-2 rounded-xl font-bold text-white bg-indigo-600 hover:bg-indigo-500 active:scale-[0.98] transition-all shadow-md shadow-indigo-600/30 disabled:opacity-50 text-sm"
         >
           <Sparkles className="w-4 h-4 text-indigo-200" />
           <span>
-            {isAnalyzing 
-              ? 'Analyzing Current Frame...' 
-              : feedMode === 'video_upload' 
-              ? `Scan Video Frame (${formatSeconds(videoCurrentTime)})`
+            {isFullScanning
+              ? 'Scanning Whole Video (1-Pass)...'
+              : isAnalyzing
+              ? 'Analyzing Frame...'
+              : feedMode === 'video_upload'
+              ? '1-Pass Full Video Scan'
               : 'Scan Frame for Threats (AI)'}
           </span>
         </button>
@@ -1152,17 +1375,28 @@ export const LiveCameraPlayer: React.FC<LiveCameraPlayerProps> = ({
 
               <button
                 type="button"
+                onClick={runFullVideoOnePassScan}
+                disabled={isAnalyzing || isFullScanning}
+                className="flex items-center gap-1.5 px-3.5 py-2 font-bold text-xs text-white bg-emerald-600 hover:bg-emerald-500 rounded-xl shadow-xs transition-colors disabled:opacity-50"
+                title="Analyze the whole uploaded video in a single AI pass using motion-peak keyframes"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>{isFullScanning ? 'Scanning Whole Video...' : '1-Pass Full Video Scan'}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setIsVideoAutoPatrol(!isVideoAutoPatrol)}
                 className={`flex items-center gap-2 px-3.5 py-2 font-bold text-xs rounded-xl shadow-xs transition-all ${
                   isVideoAutoPatrol
                     ? 'bg-rose-600 hover:bg-rose-500 text-white ring-2 ring-rose-500/50'
                     : 'bg-indigo-600 hover:bg-indigo-500 text-white'
                 }`}
-                title="Continuously scan video frames every 6.5s with Gemini AI while playing"
+                title="Continuously trigger AI scan whenever motion occurs during playback"
               >
                 <span className={`w-2.5 h-2.5 rounded-full ${isVideoAutoPatrol ? 'bg-white animate-ping' : 'bg-indigo-200'}`} />
                 <ShieldAlert className="w-4 h-4" />
-                <span>{isVideoAutoPatrol ? 'Stop Auto-Patrol' : 'Auto-Patrol Video (Continuous AI Scan)'}</span>
+                <span>{isVideoAutoPatrol ? 'Stop Auto-Patrol' : 'Auto-Patrol (Motion Trigger)'}</span>
               </button>
 
               <button

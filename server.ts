@@ -825,9 +825,9 @@ app.post('/api/agent/alert', async (req: Request, res: Response) => {
 // 6. AI VISION DETECTOR (GEMINI)
 // ==========================================
 app.post('/api/detect-incident', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const { image, incidentHint } = req.body || {};
+  const { image, incidentHint, frameTimestamps } = req.body || {};
   try {
-    const result = await analyzeSecurityFrame(image || '', incidentHint);
+    const result = await analyzeSecurityFrame(image || '', incidentHint, frameTimestamps);
     res.setHeader('Content-Type', 'application/json');
     res.json(result);
   } catch (err: any) {

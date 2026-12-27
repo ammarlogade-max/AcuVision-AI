@@ -20,11 +20,12 @@ export interface DetectionResult {
 }
 
 let lastCallTimestamp = 0;
-const MIN_CALL_INTERVAL_MS = Number(process.env.GEMINI_MIN_INTERVAL_MS || 5000); // Stay safely within free-tier RPM limits
+const MIN_CALL_INTERVAL_MS = Number(process.env.GEMINI_MIN_INTERVAL_MS || 2500);
 
 export async function analyzeSecurityFrame(
   base64Image: string,
-  incidentHint?: string
+  incidentHint?: string,
+  frameTimestamps?: string[]
 ): Promise<DetectionResult> {
   const apiKey = process.env.GEMINI_API_KEY;
 
@@ -83,8 +84,13 @@ export async function analyzeSecurityFrame(
   try {
     const ai = new GoogleGenAI({ apiKey });
 
+    const storyboardNote =
+      Array.isArray(frameTimestamps) && frameTimestamps.length > 1
+        ? `\n\nIMPORTANT TEMPORAL CONTEXT: This image is a chronological 2x2 storyboard grid from one surveillance clip with timestamps [${frameTimestamps.join(', ')}]. Inspect ALL panels together as a sequence of motion/action. If ANY panel or progression across panels shows a security threat (e.g. reaching into a cash drawer, pocketing items, fighting, weapon, fall, face concealment, fire, or trespass), set "incidentDetected": true and report it.`
+        : '';
+
     const prompt = `You are AcuVision AI, an edge CCTV security incident analyzer.
-Inspect this surveillance camera frame for high-risk anomalies, security threats, and safety incidents.
+Inspect this surveillance camera frame for high-risk anomalies, security threats, and safety incidents.${storyboardNote}
 Identify if any of these specific anomalies are present:
 
 1. "fighting": Violent physical altercation, two or more people pushing, striking, grappling, wrestling, physical struggle, aggression, or throwing punches. If you see individuals engaged in physical confrontation or brawl, flag as "fighting" (severity: "critical" or "high", incidentDetected: true) and draw bounding boxes around subjects.
